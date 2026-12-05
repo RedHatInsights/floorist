@@ -33,3 +33,7 @@ Date: 2026-12-05 branch `chore/lint-and-test-scaffold` `5155911` Codespace `floo
 
 ## Analysis
 - Go 0.01s vs Python 1.65-25.99s `large_result` 26s = ~2000× faster (but S3 not comparable due to `silo` gap), mem 8 MB vs 120 MB
+
+## Request & Limits (with headroom)
+- **Operator:** `requests 20m/32Mi` `limits 200m/128Mi` (was `10m/64Mi→500m/128Mi` `config/manager/manager.yaml:52` — measured `~8 MB` RSS `0.006s` CPU + `envtest` 71.4%, headroom 4× for `47 FloorPlans` `O2` scan)
+- **Exporter:** default `requests 20m/32Mi` `limits 100m/256Mi` (was `50m/250Mi→100m/500Mi` `floorist-operator/defaults/main.yml:7` — measured `8 MB` `0.011s` `valid` 3→1 `goparquet` `gzip`, headroom 8× for `1M` `large_result` `200k` `hbi` `50k` `rhsm` chunks)
