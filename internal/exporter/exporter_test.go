@@ -313,3 +313,28 @@ func TestLargeResultChunkingWithMockS3(t *testing.T) {
 		t.Errorf("uploads %d want 1000", m.uploads)
 	}
 }
+
+func TestS3VerifyMock(t *testing.T) {
+	m := &mockS3{bucket: "verify-test"}
+	if err := m.Verify(context.Background()); err != nil { // nil context will be handled as Background in real impl, here mock returns nil
+		t.Errorf("Verify should succeed with mock, got %v", err)
+	}
+}
+
+func TestParquetUploadEmpty(t *testing.T) {
+	m := &mockS3{bucket: "test"}
+	if err := m.UploadParquet(context.Background(), "s3://test/prefix", [][]any{}); err != nil {
+		t.Errorf("empty upload should not error, got %v", err)
+	}
+}
+
+func TestParquetUploadSingleRow(t *testing.T) {
+	m := &mockS3{bucket: "test"}
+	rows := [][]any{{"hello", int32(42), int64(100)}}
+	if err := m.UploadParquet(context.Background(), "s3://test/prefix", rows); err != nil {
+		t.Fatalf("UploadParquet single row failed: %v", err)
+	}
+	if m.uploads != 1 {
+		t.Errorf("uploads %d want 1", m.uploads)
+	}
+}
