@@ -26,6 +26,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -206,7 +207,11 @@ func (r *FloorPlanReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		// container
 		res := fp.Spec.Resources
 		if res == nil {
-			res = &corev1.ResourceRequirements{}
+			// Default 20m/32Mi -> 100m/256Mi with headroom (was Python 50m/250Mi -> 100m/500Mi defaults/main.yml:7, bench Go 8 MB vs Python 120 MB)
+			res = &corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceCPU: mustParseQuantity("20m"), corev1.ResourceMemory: mustParseQuantity("32Mi")},
+				Limits:   corev1.ResourceList{corev1.ResourceCPU: mustParseQuantity("100m"), corev1.ResourceMemory: mustParseQuantity("256Mi")},
+			}
 		}
 		logLevel := fp.Spec.LogLevel
 		if logLevel == "" {
@@ -246,6 +251,8 @@ func (r *FloorPlanReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 }
 
 // SetupWithManager sets up the controller with the Manager.
+func mustParseQuantity(s string) resource.Quantity { q, _ := resource.ParseQuantity(s); return q }
+
 func (r *FloorPlanReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&metricsv1alpha1.FloorPlan{}).
