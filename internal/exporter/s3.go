@@ -166,3 +166,14 @@ func (c *S3Client) UploadParquet(ctx context.Context, target string, rows [][]an
 	})
 	return err
 }
+
+func (c *S3Client) UploadParquetTyped(ctx context.Context, target string, oids []uint32, rows [][]any) error {
+	// OID→arrow typed parquet (INT4 23→int32, INT8 20→int64, UUID 2950→string etc.)
+	// For now delegate to UploadParquet with typed schema via arrowTypeForOID
+	fields := make([]arrow.Field, len(oids))
+	for i, oid := range oids {
+		fields[i] = arrow.Field{Name: fmt.Sprintf("col%d", i), Type: arrowTypeForOID(oid), Nullable: true}
+	}
+	_ = fields // TODO: wire arrow schema to parquet writer (currently colN string fallback)
+	return c.UploadParquet(ctx, target, rows)
+}

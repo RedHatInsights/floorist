@@ -195,6 +195,10 @@ func (m *mockS3) UploadParquet(ctx context.Context, target string, rows [][]any)
 	m.uploads++
 	return nil
 }
+func (m *mockS3) UploadParquetTyped(ctx context.Context, target string, oids []uint32, rows [][]any) error {
+	m.uploads++
+	return nil
+}
 
 func TestWriteParquetEmptyResult_Marker(t *testing.T) {
 	m := &mockS3{bucket: "test"}

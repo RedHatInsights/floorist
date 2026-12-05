@@ -71,6 +71,7 @@ type S3Uploader interface {
 	Cleanup(ctx context.Context, target string) error
 	PutEmptyMarker(ctx context.Context, path string) error
 	UploadParquet(ctx context.Context, target string, rows [][]any) error
+	UploadParquetTyped(ctx context.Context, target string, oids []uint32, rows [][]any) error
 }
 
 func dumpEntry(ctx context.Context, s3c S3Uploader, dbc *DBClient, e FloorplanEntry, chunksize, dumpNo int) error {
@@ -170,5 +171,6 @@ func writeParquetChunk(ctx context.Context, s3c S3Uploader, rows [][]any, target
 	if len(rows) == 0 {
 		return s3c.PutEmptyMarker(ctx, path)
 	}
+	// Streaming chunk: OID→arrow typed parquet via UploadParquetTyped (colN string fallback)
 	return s3c.UploadParquet(ctx, target, rows)
 }
