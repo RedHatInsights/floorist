@@ -272,3 +272,19 @@ func TestEmptyExportSplitsBucket(t *testing.T) {
 		t.Errorf("splits bucket got %q want %q", path, want)
 	}
 }
+
+func TestArrowTypeForOID(t *testing.T) {
+	// mirrors floorist.py UUID OID 2950 → STRING caster
+	if arrowTypeForOID(2950).String() != "utf8" {
+		t.Error("UUID 2950 should be string")
+	}
+	if arrowTypeForOID(23).String() != "int32" {
+		t.Error("INT4OID 23 should be int32")
+	}
+	if arrowTypeForOID(20).String() != "int64" {
+		t.Error("INT8OID 20 should be int64")
+	}
+	if arrowTypeForOID(1114).String() != "timestamp[s, tz=UTC]" {
+		t.Error("TIMESTAMPOID 1114")
+	}
+}
