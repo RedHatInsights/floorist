@@ -54,7 +54,7 @@ func (c *S3Client) PutEmptyMarker(ctx context.Context, path string) error {
 	return err
 }
 
-func (c *S3Client) UploadParquet(ctx context.Context, target string, fields []interface{}, rows [][]any) error {
+func (c *S3Client) UploadParquet(ctx context.Context, target string, fields []any, rows [][]any) error {
 	// Placeholder: TODO parquet-go write
 	return nil
 }
