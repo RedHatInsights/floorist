@@ -64,7 +64,16 @@ func Run(cfg *Config, floorplanPath string) error {
 	return nil
 }
 
-func dumpEntry(ctx context.Context, s3c *S3Client, dbc *DBClient, e FloorplanEntry, chunksize, dumpNo int) error {
+// S3Uploader is interface for S3 operations to allow mocking (S3Client implements)
+type S3Uploader interface {
+	Bucket() string
+	Verify(ctx context.Context) error
+	Cleanup(ctx context.Context, target string) error
+	PutEmptyMarker(ctx context.Context, path string) error
+	UploadParquet(ctx context.Context, target string, rows [][]any) error
+}
+
+func dumpEntry(ctx context.Context, s3c S3Uploader, dbc *DBClient, e FloorplanEntry, chunksize, dumpNo int) error {
 	path := s3Path(e.Prefix, time.Now())
 	target := fmt.Sprintf("s3://%s/%s", s3c.Bucket(), path)
 	fmt.Printf("[Dump #%d] Query: %s -> %s (chunksize %d)\n", dumpNo, e.Query, target, chunksize)
@@ -118,7 +127,7 @@ func contains(s, substr string) bool {
 }
 
 // streamQueryToS3 streams rows via pgx rows.Next() -> parquet batches with efficient S3 streaming
-func streamQueryToS3(ctx context.Context, s3c *S3Client, dbc *DBClient, query, target, path string, chunksize int) error {
+func streamQueryToS3(ctx context.Context, s3c S3Uploader, dbc *DBClient, query, target, path string, chunksize int) error {
 	if err := dbc.Ping(ctx); err != nil {
 		return err
 	}
@@ -157,7 +166,7 @@ func streamQueryToS3(ctx context.Context, s3c *S3Client, dbc *DBClient, query, t
 	return nil
 }
 
-func writeParquetChunk(ctx context.Context, s3c *S3Client, rows [][]any, target, path string) error {
+func writeParquetChunk(ctx context.Context, s3c S3Uploader, rows [][]any, target, path string) error {
 	if len(rows) == 0 {
 		return s3c.PutEmptyMarker(ctx, path)
 	}
