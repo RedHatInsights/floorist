@@ -17,29 +17,53 @@ limitations under the License.
 package v1alpha1
 
 import (
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// EDIT THIS FILE!  THIS IS SCAFFOLDING FOR YOU TO OWN!
-// NOTE: json tags are required.  Any new fields you add must have json tags for the fields to be serialized.
-
-// FloorPlanSpec defines the desired state of FloorPlan
-type FloorPlanSpec struct {
-	// INSERT ADDITIONAL SPEC FIELDS - desired state of cluster
-	// Important: Run "make" to regenerate code after modifying this file
-
-	// Foo is an example field of FloorPlan. Edit floorplan_types.go to remove/update
-	Foo string `json:"foo,omitempty"`
+// DatabaseSpec mirrors floorist-operator CRD spec.database.secretName
+type DatabaseSpec struct {
+	// SecretName containing db.host, db.user, db.password, db.name
+	SecretName string `json:"secretName"`
 }
 
-// FloorPlanStatus defines the observed state of FloorPlan
+// ObjectStoreSpec mirrors spec.objectStore.secretName
+type ObjectStoreSpec struct {
+	SecretName string `json:"secretName"`
+}
+
+// FlooristQuery defines prefix+query+chunksize (x-kubernetes-preserve-unknown-fields)
+type FlooristQuery struct {
+	Prefix    string `json:"prefix"`
+	Query     string `json:"query"`
+	Chunksize *int32 `json:"chunksize,omitempty"`
+}
+
+// FloorPlanSpec defines the desired state of FloorPlan — F1-F8 in docs/spec/SPEC_DETAILED.md
+type FloorPlanSpec struct {
+	Database    DatabaseSpec    `json:"database"`
+	ObjectStore ObjectStoreSpec `json:"objectStore"`
+	Queries     []FlooristQuery `json:"queries"`
+	// +optional
+	Resources *corev1.ResourceRequirements `json:"resources,omitempty"`
+	// +optional
+	// +kubebuilder:default:=false
+	Suspend *bool `json:"suspend,omitempty"`
+	// +optional
+	// +kubebuilder:default:="INFO"
+	LogLevel string `json:"logLevel,omitempty"`
+}
+
+// FloorPlanStatus defines the observed state — F9 status.schedule
 type FloorPlanStatus struct {
-	// INSERT ADDITIONAL STATUS FIELD - define observed state of cluster
-	// Important: Run "make" to regenerate code after modifying this file
+	// Schedule is the computed cron schedule (e.g. "5 3 * * *") used for slot dedup
+	// +optional
+	Schedule string `json:"schedule,omitempty"`
 }
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
+// +kubebuilder:resource:scope=Namespaced,shortName=fp
 
 // FloorPlan is the Schema for the floorplans API
 type FloorPlan struct {
