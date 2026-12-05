@@ -48,3 +48,13 @@ func (c *S3Client) Cleanup(ctx context.Context, target string) error {
 	// TODO: list and delete
 	return nil
 }
+
+func (c *S3Client) PutEmptyMarker(ctx context.Context, path string) error {
+	_, err := c.client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(c.bucket), Key: aws.String(path + "/"), Body: nil})
+	return err
+}
+
+func (c *S3Client) UploadParquet(ctx context.Context, target string, fields []interface{}, rows [][]any) error {
+	// Placeholder: TODO parquet-go write
+	return nil
+}
