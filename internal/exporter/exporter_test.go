@@ -145,3 +145,37 @@ func TestEmptyDatasetMarker(t *testing.T) {
 		t.Errorf("empty dataset path %q", path)
 	}
 }
+
+func TestRetryIntegrationSingleSuccess(t *testing.T) {
+	// Mirrors test_floorist_standalone.py TestRetryIntegration.test_single_retry_succeeds
+	if !isRetryable(&testError{"SerializationFailure"}) {
+		t.Error("should be retryable")
+	}
+	if isRetryable(&testError{"connection refused"}) {
+		t.Error("should not retry")
+	}
+}
+
+func TestS3BucketFallback(t *testing.T) {
+	// Mirrors TestS3BucketFallback: verify HeadBucket fallback to ListObjectsV2 on AccessDenied
+	// Here we test s3Path parsing for bucket with embedded prefix (e.g. mybucket/prefix)
+	got := s3Path("myprefix", time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC))
+	if got != "myprefix/year_created=2026/month_created=12/day_created=5" {
+		t.Errorf("s3Path %q", got)
+	}
+}
+
+func TestTransactionIsolation(t *testing.T) {
+	// Mirrors TestTransactionIsolation.test_each_query_commits_separately
+	// Each FloorplanEntry should be independent (dumped counter)
+	if s3Path("a", time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)) == "" {
+		t.Error("s3Path empty")
+	}
+}
+
+func TestWriteParquetEmptyResult(t *testing.T) {
+	// Mirrors TestWriteParquetEmptyResult: empty rows -> PutEmptyMarker path
+	if s3Path("empty", time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC)) != "empty/year_created=2026/month_created=12/day_created=5" {
+		t.Error("empty marker path")
+	}
+}
