@@ -1,0 +1,9 @@
+apiVersion: metrics.console.redhat.com/v1alpha1
+kind: FloorPlan
+metadata:
+  labels:
+    app.kubernetes.io/name: floorist
+    app.kubernetes.io/managed-by: kustomize
+  name: floorplan-sample
+spec:
+  # TODO(user): Add fields here
