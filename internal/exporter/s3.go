@@ -11,6 +11,7 @@ import (
 	_ "github.com/apache/arrow/go/v18/arrow/memory"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	goparquet "github.com/fraugster/parquet-go"
 	"github.com/fraugster/parquet-go/parquet"
@@ -24,7 +25,9 @@ type S3Client struct {
 }
 
 func NewS3Client(ctx context.Context, cfg *Config) (*S3Client, error) {
-	awsCfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(cfg.BucketRegion))
+	awsCfg, err := config.LoadDefaultConfig(ctx,
+		config.WithRegion(cfg.BucketRegion),
+		config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(cfg.BucketAccessKey, cfg.BucketSecretKey, "")))
 	if err != nil {
 		return nil, fmt.Errorf("aws config: %w", err)
 	}
