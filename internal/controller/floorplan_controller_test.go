@@ -51,7 +51,11 @@ var _ = Describe("FloorPlan Controller", func() {
 						Name:      resourceName,
 						Namespace: "default",
 					},
-					// TODO(user): Specify other spec details if needed.
+					Spec: metricsv1alpha1.FloorPlanSpec{
+						Database:    metricsv1alpha1.DatabaseSpec{SecretName: "test-db"},
+						ObjectStore: metricsv1alpha1.ObjectStoreSpec{SecretName: "test-store"},
+						Queries:     []metricsv1alpha1.FlooristQuery{{Prefix: "insights/test", Query: "SELECT 1"}},
+					},
 				}
 				Expect(k8sClient.Create(ctx, resource)).To(Succeed())
 			}
