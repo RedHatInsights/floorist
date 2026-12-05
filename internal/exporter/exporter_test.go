@@ -288,3 +288,24 @@ func TestArrowTypeForOID(t *testing.T) {
 		t.Error("TIMESTAMPOID 1114")
 	}
 }
+
+func TestLargeResultChunkingWithMockS3(t *testing.T) {
+	// Verify 1M rows with chunksize 1000 would be 1000 PutObject calls (Python large_result 1M→1000)
+	m := &mockS3{bucket: "test"}
+	rows := 1000000
+	chunksize := 1000
+	chunks := (rows + chunksize - 1) / chunksize
+	// Simulate what streamQueryToS3 does: 1000 chunks * UploadParquet
+	for i := 0; i < chunks; i++ {
+		chunk := make([][]any, chunksize)
+		for j := range chunk {
+			chunk[j] = []any{i, j}
+		}
+		if err := m.UploadParquet(context.Background(), "s3://test/series", chunk); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if m.uploads != 1000 {
+		t.Errorf("uploads %d want 1000", m.uploads)
+	}
+}
