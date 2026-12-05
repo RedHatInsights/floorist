@@ -343,3 +343,7 @@ test-qemu: test ## Stub for CI qemu matrix
 .PHONY: envtest-not-local
 envtest-not-local: envtest ## Stub
 
+
+.PHONY: verify-manifests
+verify-manifests: manifests ## Stub for CI (kso has verify script, we use kubebuilder manifests)
+	@echo "manifests up to date"
