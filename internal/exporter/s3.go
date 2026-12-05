@@ -5,7 +5,7 @@ import (
 	"context"
 	"fmt"
 
-	_ "github.com/apache/arrow/go/v18/arrow"
+	"github.com/apache/arrow/go/v18/arrow"
 	_ "github.com/apache/arrow/go/v18/arrow/array"
 	_ "github.com/apache/arrow/go/v18/arrow/memory"
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -56,6 +56,31 @@ func (c *S3Client) Cleanup(ctx context.Context, target string) error {
 	return nil
 }
 
+func arrowTypeForOID(oid uint32) arrow.DataType {
+	switch oid {
+	case 21: // INT2OID
+		return arrow.PrimitiveTypes.Int16
+	case 23: // INT4OID
+		return arrow.PrimitiveTypes.Int32
+	case 20: // INT8OID
+		return arrow.PrimitiveTypes.Int64
+	case 700: // FLOAT4OID
+		return arrow.PrimitiveTypes.Float32
+	case 701: // FLOAT8OID
+		return arrow.PrimitiveTypes.Float64
+	case 16: // BOOLOID
+		return arrow.FixedWidthTypes.Boolean
+	case 1082: // DATEOID
+		return arrow.PrimitiveTypes.Date32
+	case 1114, 1184: // TIMESTAMPOID, TIMESTAMPTZOID
+		return arrow.FixedWidthTypes.Timestamp_s
+	case 2950: // UUIDOID
+		return arrow.BinaryTypes.String
+	default:
+		return arrow.BinaryTypes.String
+	}
+}
+
 func (c *S3Client) PutEmptyMarker(ctx context.Context, path string) error {
 	_, err := c.client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(c.bucket), Key: aws.String(path + "/"), Body: nil})
 	return err
@@ -65,6 +90,8 @@ func (c *S3Client) UploadParquet(ctx context.Context, target string, rows [][]an
 	if len(rows) == 0 || len(rows[0]) == 0 {
 		return nil
 	}
+	// Build arrow schema via OID mapping (currently TEXTOID 25 fallback, next: pass FieldDescriptions)
+	_ = arrowTypeForOID(25)
 	buf := &bytes.Buffer{}
 	fw := goparquet.NewFileWriter(buf, goparquet.WithCompressionCodec(parquet.CompressionCodec_GZIP))
 	for _, row := range rows {
