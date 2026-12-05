@@ -67,7 +67,7 @@ linters:
       # Test files: relax errcheck, gosec, unparam, and goconst.
       # Repeated string literals in test data are intentional — they are the
       # actual values under test, not code duplication.
-      - linters: [errcheck, gosec, unparam, goconst, gocyclo]
+      - linters: [errcheck, gosec, unparam, goconst, gocyclo, modernize]
         path: _test\.go
       # SA5011: staticcheck on Go <1.26 does not recognize t.Fatal as noreturn,
       # so `if x == nil { t.Fatal(...) }; x.Field` triggers a false positive.
