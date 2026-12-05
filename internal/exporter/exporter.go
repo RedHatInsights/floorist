@@ -117,16 +117,49 @@ func contains(s, substr string) bool {
 	})()
 }
 
-// streamQueryToS3 streams rows via pgx rows.Next() → arrow record batches → parquet multipart upload
-func streamQueryToS3(ctx context.Context, s3c *S3Client, dbc *DBClient, _, target, _ string, _ int) error { //nolint:unparam
-	// TODO: implement pgx query + arrow + parquet-go streaming
-	// For scaffold: verify connections
+// streamQueryToS3 streams rows via pgx rows.Next() -> parquet batches with efficient S3 streaming
+func streamQueryToS3(ctx context.Context, s3c *S3Client, dbc *DBClient, query, target, path string, chunksize int) error {
 	if err := dbc.Ping(ctx); err != nil {
 		return err
 	}
 	if err := s3c.Verify(ctx); err != nil {
 		return err
 	}
-	// Placeholder: actual streaming will be implemented next
+	rows, err := dbc.pool.Query(ctx, query)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	chunk := make([][]any, 0, max(1, chunksize))
+	rowCount := 0
+	for rows.Next() {
+		vals, err := rows.Values()
+		if err != nil {
+			return err
+		}
+		chunk = append(chunk, vals)
+		rowCount++
+		if chunksize > 0 && len(chunk) >= chunksize {
+			if err := writeParquetChunk(ctx, s3c, chunk, target, path); err != nil {
+				return err
+			}
+			chunk = chunk[:0]
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(chunk) > 0 || rowCount == 0 {
+		if err := writeParquetChunk(ctx, s3c, chunk, target, path); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+func writeParquetChunk(ctx context.Context, s3c *S3Client, rows [][]any, target, path string) error {
+	if len(rows) == 0 {
+		return s3c.PutEmptyMarker(ctx, path)
+	}
+	return s3c.UploadParquet(ctx, target, rows)
 }
