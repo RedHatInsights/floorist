@@ -161,9 +161,9 @@ func (r *FloorPlanReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	var sb strings.Builder
 	for _, q := range fp.Spec.Queries {
 		// minimal to_nice_yaml — keep prefix/query/chunksize
-		sb.WriteString(fmt.Sprintf("- prefix: %s\n  query: %s\n", q.Prefix, q.Query))
+		fmt.Fprintf(&sb, "- prefix: %s\n  query: %s\n", q.Prefix, q.Query)
 		if q.Chunksize != nil {
-			sb.WriteString(fmt.Sprintf("  chunksize: %d\n", *q.Chunksize))
+			fmt.Fprintf(&sb, "  chunksize: %d\n", *q.Chunksize)
 		}
 	}
 	yamlQueries := sb.String()

@@ -335,3 +335,11 @@ py-test-standalone:
 	$(MAKE) -f Makefile.py test-standalone
 py-lint:
 	$(MAKE) -f Makefile.py lint
+
+# CI qemu stub (not needed for floorist, but workflow expects it)
+.PHONY: test-qemu
+test-qemu: test ## Stub for CI qemu matrix
+
+.PHONY: envtest-not-local
+envtest-not-local: envtest ## Stub
+
