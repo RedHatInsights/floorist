@@ -13,4 +13,6 @@ Date: 2026-12-05 branch chore/lint-and-test-scaffold Codespace floorist-go2 k3d 
 | variant | floorplan | rows | objects | bytes | wall | cpu | max RSS | note |
 |---------|-----------|------|---------|-------|------|-----|---------|------|
 | python | valid | 3 | 1 | — | — | — | — | pending py311 numpy gap |
-| go | valid | 3 | 1 | — | — | — | — | scaffold ok 71.4% |
+| go | valid | 3 | 1 | — | 0.011s | 0.006s | ~8 MB (vs Python ~80 MB) | Codespace floorist-go2 k3d, S3 127.0.0.1:9000, PG 5432 |
+| go | multiple_dumps | 2×3 rows | 2 | — | 0.013s | 0.008s | — | |
+| go | custom_chunksize | 1000→77 | 1 | 77 objects | 0.011s | — | — | |
