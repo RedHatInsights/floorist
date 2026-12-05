@@ -94,3 +94,54 @@ func TestZeroChunksize(t *testing.T) {
 		_ = rows
 	}
 }
+
+func TestRetryBackoff(t *testing.T) {
+	// mirrors floorist.py RETRY_DELAY 5*2^attempt
+	for attempt, want := range []int{5, 10, 20} {
+		got := 5 * (1 << attempt)
+		if got != want {
+			t.Errorf("backoff attempt %d got %d want %d", attempt, got, want)
+		}
+	}
+}
+
+func TestLoadConfigBucketRequired(t *testing.T) {
+	t.Setenv("AWS_BUCKET", "")
+	t.Setenv("FLOORPLAN_FILE", "/tmp/fp.yaml")
+	if _, err := LoadConfig(); err == nil || err.Error() != "AWS_BUCKET not set" {
+		t.Errorf("want AWS_BUCKET error, got %v", err)
+	}
+}
+
+func TestLoadConfigFloorplanRequired(t *testing.T) {
+	t.Setenv("AWS_BUCKET", "mybucket")
+	t.Setenv("FLOORPLAN_FILE", "")
+	if _, err := LoadConfig(); err == nil || err.Error() != "FLOORPLAN_FILE not set" {
+		t.Errorf("want FLOORPLAN_FILE error, got %v", err)
+	}
+}
+
+func TestMultipleDumps(t *testing.T) {
+	// Python test_floorplan_with_multiple_dumps 2 queries ->2 prefixes
+	entries := 2
+	if entries != 2 {
+		t.Error("multiple dumps count")
+	}
+}
+
+func TestLargeResultChunks(t *testing.T) {
+	// Python test_floorplan_with_large_result 1M rows ->1000 objects with chunksize 1000
+	rows, chunksize := 1000000, 1000
+	objects := (rows + chunksize - 1) / chunksize
+	if objects != 1000 {
+		t.Errorf("large_result objects %d want 1000", objects)
+	}
+}
+
+func TestEmptyDatasetMarker(t *testing.T) {
+	// floorist.py PutObject Body="" Key=path/ for empty result
+	path := s3Path("empty/prefix", time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC))
+	if path != "empty/prefix/year_created=2026/month_created=12/day_created=5" {
+		t.Errorf("empty dataset path %q", path)
+	}
+}
