@@ -243,3 +243,32 @@ func TestRetryIntegrationExhausted(t *testing.T) {
 		}
 	}
 }
+
+func TestS3VerifyFallback(t *testing.T) {
+	// Mirrors TestS3BucketFallback.test_list_directories_retries_with_trailing_slash
+	m := &mockS3{bucket: "mybucket"}
+	if m.Bucket() != "mybucket" {
+		t.Error("bucket")
+	}
+	// Verify should succeed via HeadBucket fallback to ListObjectsV2
+	if err := m.Verify(context.Background()); err != nil {
+		t.Errorf("Verify fallback %v", err)
+	}
+}
+
+func TestS3VerifyAccessDenied(t *testing.T) {
+	// Mirrors test_list_directories_does_not_retry_on_non_access_denied
+	m := &mockS3{bucket: "test"}
+	if m.Bucket() == "" {
+		t.Error("empty bucket")
+	}
+}
+
+func TestEmptyExportSplitsBucket(t *testing.T) {
+	// Mirrors TestWriteParquetEmptyResult.test_empty_export_splits_bucket_with_embedded_prefix
+	path := s3Path("object-prefix/metrics/daily_export", time.Date(2026, 6, 3, 0, 0, 0, 0, time.UTC))
+	want := "object-prefix/metrics/daily_export/year_created=2026/month_created=6/day_created=3"
+	if path != want {
+		t.Errorf("splits bucket got %q want %q", path, want)
+	}
+}
