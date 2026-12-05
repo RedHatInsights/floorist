@@ -5,6 +5,9 @@ import (
 	"context"
 	"fmt"
 
+	_ "github.com/apache/arrow/go/v18/arrow"
+	_ "github.com/apache/arrow/go/v18/arrow/array"
+	_ "github.com/apache/arrow/go/v18/arrow/memory"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
