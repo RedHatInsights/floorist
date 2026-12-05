@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 
 	"github.com/apache/arrow/go/v18/arrow"
 	_ "github.com/apache/arrow/go/v18/arrow/array"
@@ -79,6 +80,47 @@ func arrowTypeForOID(oid uint32) arrow.DataType {
 	default:
 		return arrow.BinaryTypes.String
 	}
+}
+
+func (c *S3Client) UploadParquetStream(ctx context.Context, target string, rows [][]any) error {
+	// Streaming: parquet writer -> pipe -> S3 multipart (for large chunks, constant mem)
+	pr, pw := io.Pipe()
+	errCh := make(chan error, 1)
+	go func() {
+		defer func() { _ = pw.Close() }()
+		fw := goparquet.NewFileWriter(pw, goparquet.WithCompressionCodec(parquet.CompressionCodec_GZIP))
+		for _, row := range rows {
+			rec := make(map[string]any, len(row))
+			for i, v := range row {
+				rec[fmt.Sprintf("col%d", i)] = fmt.Sprintf("%v", v)
+			}
+			if err := fw.AddData(rec); err != nil {
+				errCh <- err
+				return
+			}
+		}
+		if err := fw.Close(); err != nil {
+			errCh <- err
+			return
+		}
+		errCh <- nil
+	}()
+	key := target
+	if len(target) > 5 && target[:5] == "s3://" {
+		parts := target[5:]
+		for i := 0; i < len(parts); i++ {
+			if parts[i] == '/' {
+				key = parts[i+1:]
+				break
+			}
+		}
+	}
+	keyFull := key + "/" + uuid.NewString() + ".parquet"
+	_, err := c.client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(c.bucket), Key: aws.String(keyFull), Body: pr})
+	if err != nil {
+		return err
+	}
+	return <-errCh
 }
 
 func (c *S3Client) PutEmptyMarker(ctx context.Context, path string) error {
