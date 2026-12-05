@@ -39,6 +39,9 @@ Drop-in replace `ansible.sdk.operatorframework.io/v1` + Python exporter — same
 ## Drop-in invariant
 Same `floorplans.metrics.console.redhat.com` CRD `served:true`, same `apiVersion/kind/spec.database.secretName/spec.objectStore.secretName/spec.queries[].prefix|query|chunksize/spec.resources/spec.suspend/spec.logLevel/status.schedule`, same `ConfigMap {{name}}-floorplan` and `CronJob floorist-{{name}}-exporter` naming — 47 consumers (rhsm 9 prefixes, hbi 12, compliance 6, see `spec/SPEC_DETAILED.md:B`) need zero YAML change. No Python runtime.
 
+## Open questions
+- Reuse existing quay repo name? Proposed: single `quay.io/redhat-services-prod/insights-management-tenant/insights-floorist/<existing-name>` instead of 2 — which name to keep (`floorist` vs `floorist-operator`) vs new `floorist-go`? Keep existing to avoid `app-interface` churn, but needs maintainer call.
+
 ## Decisions (record here)
 - Single image? Yes — UBI micro, FIPS, one quay repo (see `INVESTIGATION.md:192`)
 - CRD stays `v1alpha1` served, no migration
