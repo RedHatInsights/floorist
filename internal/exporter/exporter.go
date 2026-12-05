@@ -140,6 +140,11 @@ func streamQueryToS3(ctx context.Context, s3c S3Uploader, dbc *DBClient, query, 
 		return err
 	}
 	defer rows.Close()
+	fds := rows.FieldDescriptions()
+	oids := make([]uint32, len(fds))
+	for i, fd := range fds {
+		oids[i] = fd.DataTypeOID
+	}
 	chunk := make([][]any, 0, max(1, chunksize))
 	rowCount := 0
 	for rows.Next() {
@@ -150,7 +155,7 @@ func streamQueryToS3(ctx context.Context, s3c S3Uploader, dbc *DBClient, query, 
 		chunk = append(chunk, vals)
 		rowCount++
 		if chunksize > 0 && len(chunk) >= chunksize {
-			if err := writeParquetChunk(ctx, s3c, chunk, target, path); err != nil {
+			if err := writeParquetChunkTyped(ctx, s3c, oids, chunk, target, path); err != nil {
 				return err
 			}
 			chunk = chunk[:0]
@@ -160,7 +165,7 @@ func streamQueryToS3(ctx context.Context, s3c S3Uploader, dbc *DBClient, query, 
 		return err
 	}
 	if len(chunk) > 0 || rowCount == 0 {
-		if err := writeParquetChunk(ctx, s3c, chunk, target, path); err != nil {
+		if err := writeParquetChunkTyped(ctx, s3c, oids, chunk, target, path); err != nil {
 			return err
 		}
 	}
@@ -173,4 +178,11 @@ func writeParquetChunk(ctx context.Context, s3c S3Uploader, rows [][]any, target
 	}
 	// Streaming chunk: OID→arrow typed parquet via UploadParquetTyped (colN string fallback)
 	return s3c.UploadParquet(ctx, target, rows)
+}
+
+func writeParquetChunkTyped(ctx context.Context, s3c S3Uploader, oids []uint32, rows [][]any, target, path string) error {
+	if len(rows) == 0 {
+		return s3c.PutEmptyMarker(ctx, path)
+	}
+	return s3c.UploadParquetTyped(ctx, target, oids, rows)
 }
