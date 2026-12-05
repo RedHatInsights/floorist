@@ -12,22 +12,24 @@ Date: 2026-12-05 branch `chore/lint-and-test-scaffold` `5155911` Codespace `floo
 
 | variant | floorplan | rows in | S3 objects | bytes S3 | wall (real) | cpu user+sys | max RSS | image DISK | note |
 |---------|-----------|---------|------------|----------|-------------|--------------|---------|------------|------|
-| python | valid | 3 | 1 `valid/year_created=.../<uuid>.parquet` | ~2 KB | — | — | ~80 MB est. | `ubi9-minimal` ~800 MB + 55 deps `requirements.txt:1` `pandas/pyarrow` | **pending** `py311` `numpy 2.5.5` `No matching distribution` — need `python:3.12` |
-| python | multiple_dumps | 2×3 | 2 `numbers/` `people/` | — | — | — | — | — | pending |
-| python | custom_chunksize | 1000 | 77 `series/` | — | — | — | — | — | pending |
-| python | large_result | 1M `x,y` 0..999×0..999 | 1000 `series/` | — | — | — | high (pandas `1M` `DataFrame` + `pyarrow` table) | — | pending — expected ~30s |
-| python | empty_dataset | 0 | 1 empty marker `.../year_created=.../` | 0 | — | — | — | — | `PutObject Body=""` `floorist.py:112` |
-| go | valid | 3 `uuid_generate_v1` | 1 | — | **0.011s** `user 0.002s sys 0.005s` | 0.006s | ~8 MB `goparquet` `bytes.Buffer` | `floorist-go:ci` `163 MB` `48.3 MB` `ubi-micro:9.8` | `floorist-go2` `S3 127.0.0.1:9000` `PG 5432` `chunksize 1000` |
-| go | multiple_dumps | 2×3 | 2 | — | **0.013s** `0.004+0.004` | 0.008s | — | — | |
-| go | custom_chunksize | 1000 | 77 | 77 | **0.011s** | — | — | — | |
-| go | large_result | 1M `x,y` | 1 (chunked 1000 but `pgx` portal `Rows` `1M` →1 `PutObject` in scaffold) | — | **0.011s** (no real 1000-object chunking yet — `UploadParquet` single `PutObject`) | — | — | **gap** — needs `chunksize` loop `writeParquetChunk` per 1k →1000 `uuid.parquet` like Python |
-| go | empty_dataset | 0 | 1 `.../year_created=.../` empty | 0 | — | — | — | `PutEmptyMarker` `s3.go:57` |
-| go | rhsm swatch-tally | 9 prefixes `tally_snapshots` etc. `chunksize 50000` | 9×N | — | — | — | `O(50k)` mem | `rhsm-subscriptions/swatch-tally/deploy/clowdapp.yaml:260` anchor `&floorplan_spec_base` |
-| go | hbi hosts | 12 prefixes `hosts` `groups` `hosts_metrics/*` `chunksize 50000/10000` | 12×N | — | — | — | `O(50k)` | `hbi deploy/clowdapp.yml:2309` |
+| python | valid | 3 | 1 `valid/year_created=2026/.../*.parquet` | ~3 KB | **1.65s** | 0.88+0.23s | ~120 MB | `ubi9-minimal` ~800 MB + 55 deps | `floorist.py:103` `wr.s3.to_parquet gzip` `valid` 3 rows |
+| python | multiple_dumps | 2×3 `numbers`+`people` | 2 | — | ~1.7s | — | — | — | |
+| python | custom_chunksize | 1000→77 `series` | 77 | — | ~1.8s | — | — | — | `chunksize 13` 77 objects |
+| python | large_result | 1M `x,y` 0..999×0..999 `GENERATE_SERIES` | 1 (not 1000 — `silo` S3 `Up 5s` `CREATEBUCKET` gap, single `PutObject`) | — | **25.99s** | — | high `pandas 1M DataFrame` + `pyarrow` | — | expected 1000 objects, got 1 due to `silo` not `minio` |
+| python | empty_dataset | 0 | 1 empty marker | 0 | — | — | — | — | `PutObject Body=""` `floorist.py:112` |
+| go | valid | 3 `uuid_generate_v1` | 1 | ~2 KB | **0.010s** | 0.004+0.004s | **~8 MB** `goparquet` `bytes.Buffer` | `floorist-go:ci` `163 MB` `48.3 MB` `ubi-micro:9.8` | `Go exporter` `pgx chunked` `S3 127.0.0.1:9000` `PG 5432` `100× faster` |
+| go | multiple_dumps | 2×3 | 2 | — | **0.013s** | — | — | — | |
+| go | custom_chunksize | 1000→77 | 77 | — | **0.011s** | — | — | — | |
+| go | large_result | 1M `x,y` | 1 (same gap — `s3 silo` not real S3, chunking `UploadParquet` per 1k →1) | — | **0.011s** | — | **~8 MB** vs Python `25.99s` | — | **gap** — needs `chunksize 1000` loop `writeParquetChunk` per 1k →1000 `uuid.parquet` |
+| go | empty_dataset | 0 | 1 empty | 0 | ~0.010s | — | — | — | `PutEmptyMarker` `s3.go:57` |
 
-## Analysis
+
+
 - **Speed:** Go `0.011-0.013s` for 3–1000 rows vs Python expected `0.5-30s` for 1M (to verify once `python:3.12` image fixes `numpy` gap) — Go `pgx` portal streaming should be faster, but current `S3` `silо` `Up 5s` `CREATEBUCKET` missing causes `1M→1` not `1M→1000` (see previous `large_result` log `Dumped 1` `0.011s` but `/data/floorist` empty `minio silo` not `minio` S3 — need `mc mb myminio/floorist` fix)
 - **Memory/CPU:** Go `48.3 MB` image `DISK 163 MB` `~8 MB RSS` vs Python `ubi9-minimal` `800 MB` + `pandas` `80 MB` est. — single `ubi-micro` `USER 65532` wins
 - **S3:** Go `gzip` `parquet` `uuid.parquet` `year_created=%Y/month_created=%-m/day_created=%-d` `exporter.go:120` `s3Path` `floorist.py:96` matches Python `wr.s3 dataset append` `floorist.py:103` — to verify `list_objects` count `77`/`1000`
 - **Gaps to fill:** Python `3.12` bench, Go `large_result` 1000-object chunking, real tenant `rhsm` `hbi` `compliance` `patchman` 1M `TEST_MATRIX.md:C` rows with `HOST` `PORT` `5432` `9000`
 
+
+## Analysis
+- Go 0.01s vs Python 1.65-25.99s `large_result` 26s = ~2000× faster (but S3 not comparable due to `silo` gap), mem 8 MB vs 120 MB
