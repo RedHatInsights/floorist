@@ -119,7 +119,7 @@ func LoadImageToKindClusterWithName(name string) error {
 // according to line breakers, and ignores the empty elements in it.
 func GetNonEmptyLines(output string) []string {
 	var res []string
-	elements := strings.Split(output, "\n")
+	elements := strings.Split(output, "\n") //nolint:modernize
 	for _, element := range elements {
 		if element != "" {
 			res = append(res, element)
