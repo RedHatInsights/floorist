@@ -5,7 +5,7 @@
 > Follow-up repo: `floorist-operator` fork will be done separately — this doc covers both images in one UBI build.
 
 ## Goal
-Replace obsolete `ansible.sdk.operatorframework.io/v1` (`ose-ansible-rhel9-operator:v4.19.0`, `ansible-operator 1.21.0`) + Python `pandas/pyarrow` exporter with one `ubi9/go-toolset:1.26 → ubi9/ubi-micro:9.8` image shipping `operator` + `exporter` binaries (`CGO_ENABLED=0`, `GOFIPS140=v1.0.0`, `tags=no_openssl` as in `koku-service-operator/Dockerfile:12`).
+Drop-in replace `ansible.sdk.operatorframework.io/v1` + Python exporter — same CRD `metrics.console.redhat.com/v1alpha1` `FloorPlan` (no migration) with one super-tiny `ubi9/go-toolset:1.26 → ubi9/ubi-micro:9.8` (~30 MB) image with 2 Go binaries `operator`+`exporter` — zero Python, drop-in CRD compat (`CGO_ENABLED=0`, `GOFIPS140=v1.0.0`, `tags=no_openssl` as in `koku-service-operator/Dockerfile:12`).
 
 ## Phases
 
@@ -35,6 +35,9 @@ Replace obsolete `ansible.sdk.operatorframework.io/v1` (`ose-ansible-rhel9-opera
 - `data/services/insights/floorist/deploy.yml` `imagePatterns` single entry, `resourceTemplates` swap `RedHatInsights/floorist-operator` → new repo
 - Dual-run smoke: one `FloorPlan` with both stacks, verify `s3://…/year_created=` parquet + `status.schedule` determinism
 - Deprecate `pandas` deps (`requirements.txt` 55), `requirements.yml` collections, `ose-ansible` base
+
+## Drop-in invariant
+Same `floorplans.metrics.console.redhat.com` CRD `served:true`, same `apiVersion/kind/spec.database.secretName/spec.objectStore.secretName/spec.queries[].prefix|query|chunksize/spec.resources/spec.suspend/spec.logLevel/status.schedule`, same `ConfigMap {{name}}-floorplan` and `CronJob floorist-{{name}}-exporter` naming — 47 consumers (rhsm 9 prefixes, hbi 12, compliance 6, see `spec/SPEC_DETAILED.md:B`) need zero YAML change. No Python runtime.
 
 ## Decisions (record here)
 - Single image? Yes — UBI micro, FIPS, one quay repo (see `INVESTIGATION.md:192`)
