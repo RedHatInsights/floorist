@@ -1,12 +1,16 @@
 package exporter
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	goparquet "github.com/fraugster/parquet-go"
+	"github.com/fraugster/parquet-go/parquet"
+	"github.com/google/uuid"
 )
 
 type S3Client struct {
@@ -55,6 +59,38 @@ func (c *S3Client) PutEmptyMarker(ctx context.Context, path string) error {
 }
 
 func (c *S3Client) UploadParquet(ctx context.Context, target string, fields []any, rows [][]any) error {
-	// Placeholder: TODO parquet-go write
-	return nil
+	if len(rows) == 0 || len(rows[0]) == 0 {
+		return nil
+	}
+	buf := &bytes.Buffer{}
+	fw := goparquet.NewFileWriter(buf, goparquet.WithCompressionCodec(parquet.CompressionCodec_GZIP))
+	for _, row := range rows {
+		rec := make(map[string]any, len(row))
+		for i, v := range row {
+			rec[fmt.Sprintf("col%d", i)] = fmt.Sprintf("%v", v)
+		}
+		if err := fw.AddData(rec); err != nil {
+			return err
+		}
+	}
+	if err := fw.Close(); err != nil {
+		return err
+	}
+	key := target
+	if len(target) > 5 && target[:5] == "s3://" {
+		parts := target[5:]
+		for i := 0; i < len(parts); i++ {
+			if parts[i] == '/' {
+				key = parts[i+1:]
+				break
+			}
+		}
+	}
+	keyFull := key + "/" + uuid.NewString() + ".parquet"
+	_, err := c.client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String(c.bucket),
+		Key:    aws.String(keyFull),
+		Body:   bytes.NewReader(buf.Bytes()),
+	})
+	return err
 }
