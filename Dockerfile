@@ -12,6 +12,7 @@ RUN GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -a -tags no_openssl -o
 RUN GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -a -tags no_openssl -o /tmp/exporter ./cmd/exporter
 
 FROM registry.access.redhat.com/ubi9/ubi-micro:9.8
+COPY --from=builder /tmp/operator /manager
 COPY --from=builder /tmp/operator /operator
 COPY --from=builder /tmp/exporter /exporter
 USER 65532:65532
