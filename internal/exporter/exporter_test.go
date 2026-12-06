@@ -810,12 +810,36 @@ func TestDBQueryWithMockPool(t *testing.T) {
 	// Here we test the pgxRows FieldDescriptions path via mockDB
 	db := &mockDB{rows: [][]any{{"x", 1}}}
 	rows, err := db.Query(context.Background(), "SELECT 1")
-	if err != nil { t.Fatal(err) }
-	if len(rows.FieldDescriptions()) != 1 { t.Error("FieldDescriptions") }
-	if !rows.Next() { t.Error("Next") }
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows.FieldDescriptions()) != 1 {
+		t.Error("FieldDescriptions")
+	}
+	if !rows.Next() {
+		t.Error("Next")
+	}
 	vals, _ := rows.Values()
-	if vals[0] != "x" { t.Errorf("Values %v", vals) }
+	if vals[0] != "x" {
+		t.Errorf("Values %v", vals)
+	}
 	rows.Close()
-	if rows.Err() != nil { t.Error("Err") }
+	if rows.Err() != nil {
+		t.Error("Err")
+	}
 }
 
+func TestPutEmptyMarkerDirect(t *testing.T) {
+	c := &S3Client{bucket: "test", client: &mockS3API{}}
+	if err := c.PutEmptyMarker(context.Background(), "empty/prefix"); err != nil {
+		t.Errorf("PutEmptyMarker %v", err)
+	}
+}
+
+func TestUploadParquetStreamWithMock(t *testing.T) {
+	c := &S3Client{bucket: "test", client: &mockS3API{}}
+	rows := [][]any{{"a", 1}, {"b", 2}}
+	if err := c.UploadParquetStream(context.Background(), "s3://test/prefix", rows); err != nil {
+		t.Fatalf("UploadParquetStream %v", err)
+	}
+}
