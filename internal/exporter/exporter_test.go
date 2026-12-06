@@ -445,3 +445,41 @@ func TestDBConfigLoad(t *testing.T) {
 		t.Errorf("config mismatch %v", cfg)
 	}
 }
+
+func TestNewS3Client(t *testing.T) {
+	cfg := &Config{
+		BucketName: "test", BucketRegion: "us-east-1",
+		BucketAccessKey: "k", BucketSecretKey: "s",
+		BucketEndpoint: "http://127.0.0.1:4566",
+	}
+	c, err := NewS3Client(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("NewS3Client %v", err)
+	}
+	if c.Bucket() != "test" {
+		t.Errorf("bucket %q", c.Bucket())
+	}
+}
+
+func TestCleanupNoop(t *testing.T) {
+	m := &mockS3{bucket: "test"}
+	if err := m.Cleanup(context.Background(), "s3://test/prefix"); err != nil {
+		t.Errorf("Cleanup %v", err)
+	}
+}
+
+func TestUploadParquetTypedEmpty(t *testing.T) { //nolint:lll
+	m := &mockS3{bucket: "test"}
+	if err := m.UploadParquetTyped(context.Background(), "s3://test/prefix", []uint32{25, 23}, [][]any{}); err != nil {
+		t.Errorf("empty typed upload %v", err)
+	}
+}
+
+func TestContainsHelper(t *testing.T) {
+	if !contains("hello SerializationFailure world", "SerializationFailure") {
+		t.Error("contains")
+	}
+	if contains("hello", "world") {
+		t.Error("not contains")
+	}
+}
