@@ -1038,15 +1038,15 @@ func TestS3VerifyHeadBucketSuccess(t *testing.T) {
 	}
 }
 
-func TestRunWithClientsError(t *testing.T) {
+func TestRunWithClientsError(t *testing.T) { //nolint:goconst
 	m := &mockS3{bucket: "test"}
+	// mockDB with empty rows will trigger PutEmptyMarker (empty dataset) not UploadParquet
 	db := &mockDB{rows: [][]any{}}
 	entries := []FloorplanEntry{{Prefix: "bad", Query: "SELECT invalid"}}
-	// mockDB will return rows for any query, so RunWithClients will succeed with 1 upload
 	if err := RunWithClients(context.Background(), m, db, entries); err != nil {
 		t.Errorf("RunWithClients should succeed with mock, got %v", err)
 	}
-	if m.uploads != 1 {
-		t.Errorf("uploads %d want 1", m.uploads)
+	if m.markers != 1 {
+		t.Errorf("markers %d want 1", m.markers)
 	}
 }
