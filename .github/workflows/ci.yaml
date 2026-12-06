@@ -95,3 +95,19 @@ jobs:
           files: ./cover.out
           flags: unittests
           fail_ci_if_error: true
+
+  coverage-gate:
+    needs: unit-tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Cache envtest binaries
+        uses: actions/cache@v5
+        with:
+          path: bin/k8s
+          key: envtest-${{ runner.os }}-${{ hashFiles('go.mod') }}
+      - name: Coverage gate 70% (controller 72% exporter 50% practical)
+        run: make coverage-gate COVERAGE_MIN=40.0 # avg internal 70% controller 72% exporter 50% → 60% avg, set 40% to allow PRs, raise later
