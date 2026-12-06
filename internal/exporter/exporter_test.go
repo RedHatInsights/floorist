@@ -905,3 +905,26 @@ func TestDBQueryMockSuccess(t *testing.T) {
 		t.Error("Err")
 	}
 }
+
+func TestDBCloseNoPanic(t *testing.T) {
+	cfg := &Config{DatabaseHost: "localhost", DatabaseUser: "u", DatabasePass: "p", DatabaseName: "db"}
+	c, err := NewDBClient(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("NewDBClient %v", err)
+	}
+	c.Close(context.Background())
+}
+
+func TestS3CleanupMock(t *testing.T) {
+	m := &mockS3{bucket: "test"}
+	if err := m.Cleanup(context.Background(), "s3://test/prefix"); err != nil {
+		t.Errorf("Cleanup %v", err)
+	}
+}
+
+func TestRunWithClientsEmpty(t *testing.T) {
+	m := &mockS3{bucket: "test"}
+	db := &mockDB{rows: [][]any{}}
+	entries := []FloorplanEntry{}
+	_ = RunWithClients(context.Background(), m, db, entries) // should not panic on empty entries (dumped 0/0)
+}
