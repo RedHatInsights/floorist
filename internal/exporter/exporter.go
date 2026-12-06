@@ -41,6 +41,10 @@ func Run(cfg *Config, floorplanPath string) error {
 	}
 	defer dbClient.Close(ctx)
 
+	return RunWithClients(ctx, s3Client, dbClient, entries)
+}
+
+func RunWithClients(ctx context.Context, s3c S3Uploader, dbc DBQuerier, entries []FloorplanEntry) error {
 	dumped := 0
 	for i, e := range entries {
 		chunksize := 1000
@@ -51,7 +55,7 @@ func Run(cfg *Config, floorplanPath string) error {
 				chunksize = *e.Chunksize
 			}
 		}
-		if err := dumpEntry(ctx, s3Client, dbClient, e, chunksize, i+1); err != nil {
+		if err := dumpEntry(ctx, s3c, dbc, e, chunksize, i+1); err != nil {
 			fmt.Printf("[Dump #%d] failed: %v\n", i+1, err)
 			continue
 		}
