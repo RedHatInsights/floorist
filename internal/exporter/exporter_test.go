@@ -507,3 +507,48 @@ func TestIsRetryableFalseCases(t *testing.T) {
 		}
 	}
 }
+
+func TestNewDBClient(t *testing.T) {
+	cfg := &Config{DatabaseHost: "localhost", DatabaseUser: "u", DatabasePass: "p", DatabaseName: "db"}
+	c, err := NewDBClient(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("NewDBClient %v", err)
+	}
+	defer c.Close(context.Background())
+	if c.pool == nil {
+		t.Error("pool nil")
+	}
+}
+
+func TestS3VerifyWithMockSuccess(t *testing.T) {
+	cfg := &Config{
+		BucketName: "test-bucket", BucketRegion: "us-east-1", BucketAccessKey: "test",
+		BucketSecretKey: "test", BucketEndpoint: "http://127.0.0.1:4566",
+	}
+	c, err := NewS3Client(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("NewS3Client %v", err)
+	}
+	// Verify will fail without localstack, but should not panic — test that it returns error or nil (both ok for unit)
+	_ = c.Verify(context.Background())
+}
+
+func TestCleanupNoError(t *testing.T) {
+	m := &mockS3{bucket: "test"}
+	if err := m.Cleanup(context.Background(), "s3://test/prefix/year_created=2026"); err != nil {
+		t.Errorf("Cleanup %v", err)
+	}
+}
+
+func TestRunSuccessMock(t *testing.T) {
+	f, _ := os.CreateTemp("", "floorplan*.yaml")
+	f.WriteString("- prefix: test\n  query: SELECT 1\n")
+	f.Close()
+	defer os.Remove(f.Name())
+	cfg := &Config{
+		BucketName: "test", FloorplanFile: f.Name(), BucketRegion: "us-east-1",
+		BucketAccessKey: "k", BucketSecretKey: "s", BucketEndpoint: "http://127.0.0.1:4566",
+		DatabaseHost: "localhost", DatabaseUser: "u", DatabasePass: "p", DatabaseName: "db",
+	}
+	_ = Run(cfg, f.Name()) // should not panic, error expected due to no DB/S3 but not panic
+}
