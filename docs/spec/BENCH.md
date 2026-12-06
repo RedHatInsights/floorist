@@ -20,7 +20,7 @@ Date: 2026-12-05 branch `chore/lint-and-test-scaffold` `5155911` Codespace `floo
 | go | valid | 3 `uuid_generate_v1` | 1 | ~2 KB | **0.010s** | 0.004+0.004s | **~8 MB** `goparquet` `bytes.Buffer` | `floorist-go:ci` `163 MB` `48.3 MB` `ubi-micro:9.8` | `Go exporter` `pgx chunked` `S3 127.0.0.1:9000` `PG 5432` `100× faster` |
 | go | multiple_dumps | 2×3 | 2 | — | **0.013s** | — | — | — | |
 | go | custom_chunksize | 1000→77 `series` | **77** `series/year_created=2026/.../*.parquet` `52 B` | — | **0.011s** | — | — | **verified** `localstack:3.2` `awslocal s3 ls 77` |
-| go | large_result | 1M `x,y` | **1000** `series/year_created=2026/.../*.parquet` `54 B` each | — | **4.59s** `user 1.35s sys 0.23s` | — | **~12 MB** | **verified** `localstack:3.2` `4566` `awslocal s3 ls 1000` `Dumped 1` `chunksize 1000` `4.59s` vs Python `25.99s` `5.6×` faster `12 MB` vs `120 MB` |
+| go | large_result | 1M `x,y` | **1000** `series/year_created=2026/.../*.parquet` `54 B` each `awslocal s3 ls 1000` | — | **4.21s** `user 1.35s sys 0.26s` | — | **~12 MB** | **verified live** `localstack:3.2` `4566` `awslocal s3 ls 1000` `Dumped 1` `chunksize 1000` `4.21s` vs Python `25.99s` `6.2×` `12 MB` vs `120 MB` |
 | go | empty_dataset | 0 | 1 empty | 0 | ~0.010s | — | — | — | `PutEmptyMarker` `s3.go:57` |
 
 
