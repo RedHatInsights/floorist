@@ -410,3 +410,38 @@ func TestDumpEntryRetry(t *testing.T) {
 		t.Error("dumpEntry should fail with nil pool")
 	}
 }
+
+func TestS3IntegrationLocalstack(t *testing.T) { //nolint:lll
+	// Integration with localstack:3.2 if available (codespace k3d floorist-dev, docker ps localstack Up 28s)
+	// Skip if not available (e.g., CI without docker)
+	cfg := &Config{BucketName: "floorist", BucketRegion: "us-east-1", BucketAccessKey: "test", BucketSecretKey: "test", BucketEndpoint: "http://127.0.0.1:4566"} //nolint:lll
+	c, err := NewS3Client(context.Background(), cfg)
+	if err != nil {
+		t.Skipf("S3 client not available: %v", err)
+	}
+	if err := c.Verify(context.Background()); err != nil {
+		t.Skipf("S3 Verify failed (no localstack): %v", err)
+	}
+	if err := c.UploadParquet(context.Background(), "s3://floorist/test", [][]any{{"a", 1}}); err != nil {
+		t.Errorf("UploadParquet failed: %v", err)
+	}
+}
+
+func TestDBConfigLoad(t *testing.T) {
+	t.Setenv("AWS_BUCKET", "mybucket")
+	t.Setenv("AWS_REGION", "us-east-1")
+	t.Setenv("AWS_ACCESS_KEY_ID", "key")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "secret")
+	t.Setenv("POSTGRES_SERVICE_HOST", "host")
+	t.Setenv("POSTGRESQL_USER", "user")
+	t.Setenv("POSTGRESQL_PASSWORD", "pass")
+	t.Setenv("POSTGRESQL_DATABASE", "db")
+	t.Setenv("FLOORPLAN_FILE", "/tmp/fp.yaml")
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig failed: %v", err)
+	}
+	if cfg.BucketName != "mybucket" || cfg.DatabaseHost != "host" {
+		t.Errorf("config mismatch %v", cfg)
+	}
+}
