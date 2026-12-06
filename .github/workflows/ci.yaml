@@ -48,6 +48,7 @@ jobs:
           path: cover.out
 
   unit-tests-qemu:
+    if: github.repository == 'RedHatInsights/floorist'
     strategy:
       matrix:
         # arch: [arm64, s390x, ppc64le]  # kubebuilder is not available for s390x yet
@@ -72,6 +73,7 @@ jobs:
           GOARCH: ${{ matrix.arch }}
 
   coverage:
+    if: github.repository == 'RedHatInsights/floorist'
     needs: unit-tests
     runs-on: ubuntu-latest
     steps:
