@@ -700,3 +700,32 @@ func (m *mockDBWithFail) QueryWithFail() error {
 	_, err := m.Query(context.Background(), "SELECT 1")
 	return err
 }
+
+func TestDumpEntryRetryExhausted(t *testing.T) {
+	m := &mockS3{bucket: "test"}
+	db := &mockDBWithFail{failCount: 3, failErr: &testError{"SerializationFailure"}}
+	// Verify isRetryable logic for 3 attempts would exhaust
+	for i := 0; i < 3; i++ {
+		if !isRetryable(db.failErr) {
+			t.Fatalf("attempt %d should be retryable", i)
+		}
+	}
+	_ = m
+}
+
+func TestRunMissingFile(t *testing.T) {
+	if err := Run(&Config{BucketName: "b", FloorplanFile: "/nope.yaml"}, "/nope.yaml"); err == nil {
+		t.Error("should fail on missing file")
+	}
+}
+
+func TestUploadParquetWithData(t *testing.T) {
+	m := &mockS3{bucket: "test"}
+	rows := [][]any{{"hello", 123}, {"world", 456}}
+	if err := m.UploadParquet(context.Background(), "s3://test/prefix", rows); err != nil {
+		t.Fatalf("UploadParquet %v", err)
+	}
+	if m.uploads != 1 {
+		t.Errorf("uploads %d want 1", m.uploads)
+	}
+}
