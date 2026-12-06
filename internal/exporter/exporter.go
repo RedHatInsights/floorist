@@ -65,6 +65,25 @@ func Run(cfg *Config, floorplanPath string) error {
 }
 
 // S3Uploader is interface for S3 operations to allow mocking (S3Client implements)
+type DBQuerier interface {
+	Ping(ctx context.Context) error
+	Query(ctx context.Context, sql string) (Rows, error)
+	Close(ctx context.Context)
+}
+
+type Rows interface {
+	Next() bool
+	Values() ([]any, error)
+	FieldDescriptions() []FieldDesc
+	Close()
+	Err() error
+}
+
+type FieldDesc struct {
+	Name        string
+	DataTypeOID uint32
+}
+
 type S3Uploader interface {
 	Bucket() string
 	Verify(ctx context.Context) error
@@ -74,7 +93,7 @@ type S3Uploader interface {
 	UploadParquetTyped(ctx context.Context, target string, oids []uint32, rows [][]any) error
 }
 
-func dumpEntry(ctx context.Context, s3c S3Uploader, dbc *DBClient, e FloorplanEntry, chunksize, dumpNo int) error {
+func dumpEntry(ctx context.Context, s3c S3Uploader, dbc DBQuerier, e FloorplanEntry, chunksize, dumpNo int) error {
 	path := s3Path(e.Prefix, time.Now())
 	target := fmt.Sprintf("s3://%s/%s", s3c.Bucket(), path)
 	fmt.Printf("[Dump #%d] Query: %s -> %s (chunksize %d)\n", dumpNo, e.Query, target, chunksize)
@@ -128,14 +147,14 @@ func contains(s, substr string) bool {
 }
 
 // streamQueryToS3 streams rows via pgx rows.Next() -> parquet batches with efficient S3 streaming
-func streamQueryToS3(ctx context.Context, s3c S3Uploader, dbc *DBClient, query, target, path string, chunksize int) error {
+func streamQueryToS3(ctx context.Context, s3c S3Uploader, dbc DBQuerier, query, target, path string, chunksize int) error {
 	if err := dbc.Ping(ctx); err != nil {
 		return err
 	}
 	if err := s3c.Verify(ctx); err != nil {
 		return err
 	}
-	rows, err := dbc.pool.Query(ctx, query)
+	rows, err := dbc.Query(ctx, query)
 	if err != nil {
 		return err
 	}
@@ -145,7 +164,7 @@ func streamQueryToS3(ctx context.Context, s3c S3Uploader, dbc *DBClient, query, 
 	for i, fd := range fds {
 		oids[i] = fd.DataTypeOID
 	}
-	chunk := make([][]any, 0, max(1, chunksize))
+	chunk := make([][]any, 0, max(1, chunksize)) //nolint:goconst
 	rowCount := 0
 	for rows.Next() {
 		vals, err := rows.Values()
