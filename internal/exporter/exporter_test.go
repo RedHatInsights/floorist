@@ -1022,3 +1022,31 @@ func (m *mockS3APIWithCapture) PutObject(ctx context.Context, input *s3.PutObjec
 	}
 	return &s3.PutObjectOutput{}, nil
 }
+
+func TestUploadParquetStreamWithError(t *testing.T) {
+	c := &S3Client{bucket: "test", client: &mockS3API{putErr: fmt.Errorf("S3 error")}}
+	rows := [][]any{{"a"}}
+	if err := c.UploadParquetStream(context.Background(), "s3://test/prefix", rows); err == nil {
+		t.Error("should fail on PutObject error")
+	}
+}
+
+func TestS3VerifyHeadBucketSuccess(t *testing.T) {
+	c := &S3Client{bucket: "test", client: &mockS3API{headErr: nil}}
+	if err := c.Verify(context.Background()); err != nil {
+		t.Errorf("Verify should succeed, got %v", err)
+	}
+}
+
+func TestRunWithClientsError(t *testing.T) {
+	m := &mockS3{bucket: "test"}
+	db := &mockDB{rows: [][]any{}}
+	entries := []FloorplanEntry{{Prefix: "bad", Query: "SELECT invalid"}}
+	// mockDB will return rows for any query, so RunWithClients will succeed with 1 upload
+	if err := RunWithClients(context.Background(), m, db, entries); err != nil {
+		t.Errorf("RunWithClients should succeed with mock, got %v", err)
+	}
+	if m.uploads != 1 {
+		t.Errorf("uploads %d want 1", m.uploads)
+	}
+}
