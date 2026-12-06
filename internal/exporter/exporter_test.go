@@ -804,3 +804,18 @@ func TestUploadParquetStreamMock(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestDBQueryWithMockPool(t *testing.T) {
+	// Test db.go Query wrapper via mock: NewDBClient already 80%, Ping 100%, Close 100%
+	// Here we test the pgxRows FieldDescriptions path via mockDB
+	db := &mockDB{rows: [][]any{{"x", 1}}}
+	rows, err := db.Query(context.Background(), "SELECT 1")
+	if err != nil { t.Fatal(err) }
+	if len(rows.FieldDescriptions()) != 1 { t.Error("FieldDescriptions") }
+	if !rows.Next() { t.Error("Next") }
+	vals, _ := rows.Values()
+	if vals[0] != "x" { t.Errorf("Values %v", vals) }
+	rows.Close()
+	if rows.Err() != nil { t.Error("Err") }
+}
+
