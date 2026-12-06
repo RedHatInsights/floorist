@@ -843,3 +843,20 @@ func TestUploadParquetStreamWithMock(t *testing.T) {
 		t.Fatalf("UploadParquetStream %v", err)
 	}
 }
+
+func TestS3ClientUploadParquetWithMockAPI(t *testing.T) {
+	c := &S3Client{bucket: "test", client: &mockS3API{}}
+	rows := [][]any{{"hello", int32(42)}, {"world", int32(100)}}
+	if err := c.UploadParquet(context.Background(), "s3://test/prefix", rows); err != nil {
+		t.Fatalf("UploadParquet %v", err)
+	}
+}
+
+func TestS3ClientUploadParquetTypedWithMockAPI(t *testing.T) {
+	c := &S3Client{bucket: "test", client: &mockS3API{}}
+	rows := [][]any{{"a", int32(1)}, {"b", int32(2)}}
+	oids := []uint32{25, 23}
+	if err := c.UploadParquetTyped(context.Background(), "s3://test/prefix", oids, rows); err != nil {
+		t.Fatalf("UploadParquetTyped %v", err)
+	}
+}
