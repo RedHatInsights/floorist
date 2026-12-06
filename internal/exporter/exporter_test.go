@@ -943,3 +943,17 @@ func TestS3UploadParquetStreamWithData(t *testing.T) {
 		t.Fatalf("UploadParquetStream %v", err)
 	}
 }
+
+func TestDBNewClientWithBadHost(t *testing.T) {
+	cfg := &Config{DatabaseHost: "bad host!", DatabaseUser: "u", DatabasePass: "p", DatabaseName: "db"}
+	if _, err := NewDBClient(context.Background(), cfg); err == nil {
+		t.Error("should fail on bad host")
+	}
+}
+
+func TestS3UploadParquetEmptyRows(t *testing.T) {
+	c := &S3Client{bucket: "test", client: &mockS3API{}}
+	if err := c.UploadParquet(context.Background(), "s3://test/prefix", [][]any{{}}); err != nil {
+		t.Errorf("UploadParquet empty row %v", err)
+	}
+}
