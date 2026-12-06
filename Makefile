@@ -347,3 +347,19 @@ envtest-not-local: envtest ## Stub
 .PHONY: verify-manifests
 verify-manifests: manifests ## Stub for CI (kso has verify script, we use kubebuilder manifests)
 	@echo "manifests up to date"
+
+COVERAGE_PKG ?= ./internal/...
+COVERAGE_MIN ?= 70.0
+
+.PHONY: coverage-gate
+coverage-gate: envtest ## Fail if ./internal/... coverage is below COVERAGE_MIN (practical: controller 72% exporter 50% → 70% avg)
+	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" go test $(COVERAGE_PKG) -coverprofile cover.internal.out -coverpkg=$(COVERAGE_PKG)
+	@go tool cover -func=cover.internal.out | awk -v min="$(COVERAGE_MIN)" '\
+	  /^total:/ {\
+	    found=1;\
+	    pct=$$NF; gsub(/%/,"",pct);\
+	    if (pct+0 < min+0) { printf "FAIL: internal coverage %.1f%% is below minimum %.1f%% coverage-gate\n", pct, min; exit 1 }\
+	    printf "OK: internal coverage %.1f%% (minimum %.1f%%)\n", pct, min\
+	  }\
+	  END { if (!found) { print "FAIL: no total coverage line in cover.internal.out"; exit 1 } }'
+
