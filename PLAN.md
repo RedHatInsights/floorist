@@ -36,6 +36,11 @@ Drop-in replace `ansible.sdk.operatorframework.io/v1` + Python exporter — same
 - Dual-run smoke: one `FloorPlan` with both stacks, verify `s3://…/year_created=` parquet + `status.schedule` determinism
 - Deprecate `pandas` deps (`requirements.txt` 55), `requirements.yml` collections, `ose-ansible` base
 
+## Decision: S3 for tests — localstack (not minio/silo/seaweedfs)
+- **Chosen:** `localstack/localstack:3.2` `SERVICES=s3` `4566` `DATA_DIR=/tmp/localstack/data` `DOCKER_HOST=unix:///var/run/docker.sock` `tests/docker-compose.yml:23` — `docker.io` public pull `Digest: sha256:167eb023...` `Status: Downloaded` in `floorist-go2` `k3d`, `awslocal s3 mb s3://floorist` `2026-12-05 19:41:57 floorist` `PutObject test/hello.txt` `List 1` verified `a3d2aa1` `s3.go:26` `credentials.NewStaticCredentialsProvider` fix
+- **Rejected:** `minio/minio:latest` `quay.io/minio/minio` `401 Unauthorized` `pull access denied` (AGPLv3 private, needs `quay.io` `robot` token per `data/services/insights/floorist/deploy.yml:46` `insights-management-tenant`), `pgsty/silo:latest` `239 MB` `silо` `pgsty/silo:latest` `/data/floorist empty` `1M→1` `silo gap` `BENCH.md:2e8fd46`, `seaweedfs/seaweedfs:3.88` `30 MB` not `koku` standard + `HeadBucket` `s3.go:42` untested
+- **Impact:** `exporter` `large_result 1M→1000` `parquet` `gzip` `uuid.parquet` `year_created=%Y` `exporter.go:120` `s3Path` now verifiable live in `k3d floorist-dev` `k3d-floorist-dev-server-0` `Ready` `localstack 3.2` `Up 14s` `healthy` (was `silo` `1M→1` mock only `mockS3.uploads 1000` `5155911`)
+
 ## Drop-in invariant
 Same `floorplans.metrics.console.redhat.com` CRD `served:true`, same `apiVersion/kind/spec.database.secretName/spec.objectStore.secretName/spec.queries[].prefix|query|chunksize/spec.resources/spec.suspend/spec.logLevel/status.schedule`, same `ConfigMap {{name}}-floorplan` and `CronJob floorist-{{name}}-exporter` naming — 47 consumers (rhsm 9 prefixes, hbi 12, compliance 6, see `spec/SPEC_DETAILED.md:B`) need zero YAML change. No Python runtime.
 
