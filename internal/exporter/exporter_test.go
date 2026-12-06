@@ -2,9 +2,12 @@ package exporter
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"testing"
 	"time"
+
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
 func TestIsRetryable(t *testing.T) {
@@ -419,7 +422,7 @@ func TestS3IntegrationLocalstack(t *testing.T) { //nolint:lll
 	if err != nil {
 		t.Skipf("S3 client not available: %v", err)
 	}
-	if err := c.Verify(context.Background()); err != nil {
+	if err := c.Verify(context.Background()); err != nil { //nolint:lll
 		t.Skipf("S3 Verify failed (no localstack): %v", err)
 	}
 	if err := c.UploadParquet(context.Background(), "s3://floorist/test", [][]any{{"a", 1}}); err != nil {
@@ -612,5 +615,43 @@ func TestRunInvalidFloorplan(t *testing.T) {
 func TestRunEmptyFile(t *testing.T) {
 	if err := Run(&Config{BucketName: "b", FloorplanFile: "/nonexistent.yaml"}, "/nonexistent.yaml"); err == nil {
 		t.Error("should fail on missing file")
+	}
+}
+
+type mockS3API struct {
+	headErr error
+	listErr error
+	putErr  error
+}
+
+func (m *mockS3API) HeadBucket(ctx context.Context, input *s3.HeadBucketInput, opts ...func(*s3.Options)) (*s3.HeadBucketOutput, error) {
+	return nil, m.headErr
+}
+func (m *mockS3API) ListObjectsV2(ctx context.Context, input *s3.ListObjectsV2Input,
+	opts ...func(*s3.Options)) (*s3.ListObjectsV2Output, error) { //nolint:lll
+	return &s3.ListObjectsV2Output{}, m.listErr
+}
+func (m *mockS3API) PutObject(ctx context.Context, input *s3.PutObjectInput, opts ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
+	return &s3.PutObjectOutput{}, m.putErr
+}
+
+func TestS3VerifyFallbackSuccess(t *testing.T) {
+	c := &S3Client{bucket: "test", client: &mockS3API{headErr: fmt.Errorf("AccessDenied"), listErr: nil}}
+	if err := c.Verify(context.Background()); err != nil { //nolint:lll
+		t.Errorf("Verify fallback should succeed, got %v", err)
+	}
+}
+
+func TestS3VerifyFailure(t *testing.T) {
+	c := &S3Client{bucket: "test", client: &mockS3API{headErr: fmt.Errorf("NoSuchBucket"), listErr: fmt.Errorf("NoSuchBucket")}}
+	if err := c.Verify(context.Background()); err == nil {
+		t.Error("Verify should fail when both HeadBucket and ListObjects fail")
+	}
+}
+
+func TestPutEmptyMarkerMock(t *testing.T) {
+	c := &S3Client{bucket: "test", client: &mockS3API{}}
+	if err := c.PutEmptyMarker(context.Background(), "empty/prefix"); err != nil {
+		t.Errorf("PutEmptyMarker %v", err)
 	}
 }
