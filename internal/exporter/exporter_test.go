@@ -483,3 +483,27 @@ func TestContainsHelper(t *testing.T) {
 		t.Error("not contains")
 	}
 }
+
+func TestRunWithValidFloorplan(t *testing.T) {
+	f, _ := os.CreateTemp("", "floorplan*.yaml")
+	f.WriteString("- prefix: test\n  query: SELECT 1\n")
+	f.Close()
+	defer os.Remove(f.Name())
+	cfg := &Config{BucketName: "b", FloorplanFile: f.Name()}
+	_ = Run(cfg, f.Name()) // should not panic, error expected without real S3/DB
+}
+
+func TestS3PathYearCreated(t *testing.T) {
+	got := s3Path("insights/prefix", time.Date(2026, 3, 15, 0, 0, 0, 0, time.UTC))
+	if got != "insights/prefix/year_created=2026/month_created=3/day_created=15" {
+		t.Errorf("s3Path %q", got)
+	}
+}
+
+func TestIsRetryableFalseCases(t *testing.T) {
+	for _, msg := range []string{"timeout", "connection reset", "syntax error"} {
+		if isRetryable(&testError{msg}) {
+			t.Errorf("should not retry %q", msg)
+		}
+	}
+}
