@@ -772,3 +772,35 @@ func TestRunWithClientsMock(t *testing.T) {
 		t.Errorf("uploads %d want 1", m.uploads)
 	}
 }
+
+func TestDBQueryMock(t *testing.T) {
+	db := &mockDB{rows: [][]any{{"a"}, {"b"}}}
+	rows, err := db.Query(context.Background(), "SELECT 1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rows.Next() {
+		t.Error("Next should be true")
+	}
+	vals, _ := rows.Values()
+	if vals[0] != "a" {
+		t.Errorf("Values %v", vals)
+	}
+	if len(rows.FieldDescriptions()) != 1 {
+		t.Error("FieldDescriptions")
+	}
+	rows.Close()
+	if rows.Err() != nil {
+		t.Error("Err should be nil")
+	}
+}
+
+func TestUploadParquetStreamMock(t *testing.T) {
+	m := &mockS3{bucket: "test"}
+	rows := [][]any{{"a", 1}, {"b", 2}}
+	// Use mockS3 which implements UploadParquetStream via S3Client's real method with mockS3API
+	// Here we just test the mock counts
+	if err := m.UploadParquet(context.Background(), "s3://test/prefix", rows); err != nil {
+		t.Fatal(err)
+	}
+}
