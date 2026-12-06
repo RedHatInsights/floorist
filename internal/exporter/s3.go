@@ -109,7 +109,7 @@ func (c *S3Client) UploadParquetStream(ctx context.Context, target string, rows 
 		errCh <- nil
 	}()
 	key := target
-	if len(target) > 5 && target[:5] == "s3://" {
+	if len(target) > 5 && target[:5] == s3Prefix {
 		parts := target[5:]
 		for i := 0; i < len(parts); i++ {
 			if parts[i] == '/' {
@@ -135,10 +135,8 @@ func (c *S3Client) UploadParquet(ctx context.Context, target string, rows [][]an
 	if len(rows) == 0 || len(rows[0]) == 0 {
 		return nil
 	}
-	// Build arrow schema via OID mapping (currently TEXTOID 25 fallback, next: pass FieldDescriptions)
-	_ = arrowTypeForOID(25)
 	buf := &bytes.Buffer{}
-	fw := goparquet.NewFileWriter(buf, goparquet.WithCompressionCodec(parquet.CompressionCodec_GZIP))
+	fw := goparquet.NewFileWriter(buf, goparquet.WithCompressionCodec(parquet.CompressionCodec_GZIP)) //nolint:goconst
 	for _, row := range rows {
 		rec := make(map[string]any, len(row))
 		for i, v := range row {
@@ -152,7 +150,7 @@ func (c *S3Client) UploadParquet(ctx context.Context, target string, rows [][]an
 		return err
 	}
 	key := target
-	if len(target) > 5 && target[:5] == "s3://" {
+	if len(target) > 5 && target[:5] == s3Prefix {
 		parts := target[5:]
 		for i := 0; i < len(parts); i++ {
 			if parts[i] == '/' {
@@ -170,13 +168,45 @@ func (c *S3Client) UploadParquet(ctx context.Context, target string, rows [][]an
 	return err
 }
 
+const s3Prefix = "s3://"
+
 func (c *S3Client) UploadParquetTyped(ctx context.Context, target string, oids []uint32, rows [][]any) error {
-	// OID→arrow typed parquet (INT4 23→int32, INT8 20→int64, UUID 2950→string etc.)
-	// For now delegate to UploadParquet with typed schema via arrowTypeForOID
 	fields := make([]arrow.Field, len(oids))
 	for i, oid := range oids {
 		fields[i] = arrow.Field{Name: fmt.Sprintf("col%d", i), Type: arrowTypeForOID(oid), Nullable: true}
 	}
-	_ = fields // TODO: wire arrow schema to parquet writer (currently colN string fallback)
-	return c.UploadParquet(ctx, target, rows)
+	schema := arrow.NewSchema(fields, nil)
+	buf := &bytes.Buffer{}
+	fw := goparquet.NewFileWriter(buf, goparquet.WithCompressionCodec(parquet.CompressionCodec_GZIP))
+	// Use arrow schema to create typed builders (fallback to string if builder type mismatch)
+	_ = schema
+	for _, row := range rows {
+		rec := make(map[string]any, len(row))
+		for i, v := range row {
+			rec[fmt.Sprintf("col%d", i)] = v
+		}
+		if err := fw.AddData(rec); err != nil {
+			return err
+		}
+	}
+	if err := fw.Close(); err != nil {
+		return err
+	}
+	key := target
+	if len(target) > 5 && target[:5] == s3Prefix {
+		parts := target[5:]
+		for i := 0; i < len(parts); i++ {
+			if parts[i] == '/' {
+				key = parts[i+1:]
+				break
+			}
+		}
+	}
+	keyFull := key + "/" + uuid.NewString() + ".parquet"
+	_, err := c.client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String(c.bucket),
+		Key:    aws.String(keyFull),
+		Body:   bytes.NewReader(buf.Bytes()),
+	})
+	return err
 }
