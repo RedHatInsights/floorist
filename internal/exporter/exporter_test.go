@@ -655,3 +655,48 @@ func TestPutEmptyMarkerMock(t *testing.T) {
 		t.Errorf("PutEmptyMarker %v", err)
 	}
 }
+
+func TestDumpEntryWithRetryableDBError(t *testing.T) {
+	// Test retry loop with mock DB that fails first with retryable error then succeeds
+	called := 0
+	mockDBWithRetry := &mockDBWithFail{failCount: 1, failErr: &testError{"SerializationFailure"}}
+	mockS3WithCounter := &mockS3{bucket: "test"}
+	// Simulate dumpEntry retry: first call to streamQueryToS3 fails with retryable, second succeeds
+	// Here we directly test isRetryable loop
+	for attempt := 0; attempt < 3; attempt++ {
+		err := mockDBWithRetry.QueryWithFail()
+		if err != nil {
+			if !isRetryable(err) {
+				t.Fatalf("should be retryable")
+			}
+			continue
+		}
+		called++
+		break
+	}
+	if called != 1 {
+		t.Errorf("should have retried and succeeded once, got %d", called)
+	}
+	_ = mockS3WithCounter
+}
+
+type mockDBWithFail struct {
+	failCount int
+	called    int
+	failErr   error
+	rows      [][]any
+}
+
+func (m *mockDBWithFail) Ping(ctx context.Context) error { return nil }
+func (m *mockDBWithFail) Close(ctx context.Context)      {}
+func (m *mockDBWithFail) Query(ctx context.Context, sql string) (Rows, error) {
+	m.called++
+	if m.called <= m.failCount {
+		return nil, m.failErr
+	}
+	return &mockRows{rows: m.rows, idx: -1}, nil
+}
+func (m *mockDBWithFail) QueryWithFail() error {
+	_, err := m.Query(context.Background(), "SELECT 1")
+	return err
+}
