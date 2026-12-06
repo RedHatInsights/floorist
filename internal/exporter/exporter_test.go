@@ -587,3 +587,30 @@ func TestStreamQueryToS3Mock(t *testing.T) {
 		t.Errorf("uploads %d want 1", m.uploads)
 	}
 }
+
+func TestNewS3ClientNoEndpoint(t *testing.T) {
+	cfg := &Config{BucketName: "b", BucketRegion: "us-east-1", BucketAccessKey: "k", BucketSecretKey: "s"}
+	c, err := NewS3Client(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("NewS3Client %v", err)
+	}
+	if c.Bucket() != "b" {
+		t.Error("bucket")
+	}
+}
+
+func TestRunInvalidFloorplan(t *testing.T) {
+	f, _ := os.CreateTemp("", "bad*.yaml")
+	f.WriteString("not yaml: : :")
+	f.Close()
+	defer os.Remove(f.Name())
+	if err := Run(&Config{BucketName: "b", FloorplanFile: f.Name()}, f.Name()); err == nil {
+		t.Error("should fail on invalid yaml")
+	}
+}
+
+func TestRunEmptyFile(t *testing.T) {
+	if err := Run(&Config{BucketName: "b", FloorplanFile: "/nonexistent.yaml"}, "/nonexistent.yaml"); err == nil {
+		t.Error("should fail on missing file")
+	}
+}
