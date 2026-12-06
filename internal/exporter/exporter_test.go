@@ -338,3 +338,47 @@ func TestParquetUploadSingleRow(t *testing.T) {
 		t.Errorf("uploads %d want 1", m.uploads)
 	}
 }
+
+func TestS3VerifySuccess(t *testing.T) {
+	m := &mockS3{bucket: "verify-ok"}
+	if err := m.Verify(context.Background()); err != nil {
+		t.Errorf("Verify should succeed, got %v", err)
+	}
+}
+
+func TestS3PutEmptyMarker(t *testing.T) {
+	m := &mockS3{bucket: "test"}
+	if err := m.PutEmptyMarker(context.Background(), "empty/path"); err != nil {
+		t.Fatal(err)
+	}
+	if m.markers != 1 {
+		t.Errorf("markers %d want 1", m.markers)
+	}
+}
+
+func TestUploadParquetEmptyNoError(t *testing.T) {
+	m := &mockS3{bucket: "test"}
+	if err := m.UploadParquet(context.Background(), "s3://test/prefix", [][]any{}); err != nil {
+		t.Errorf("empty upload should not error, got %v", err)
+	}
+}
+
+func TestArrowTypeForAllOIDs(t *testing.T) {
+	for _, oid := range []uint32{21, 23, 20, 700, 701, 16, 1082, 1114, 1184, 2950, 1043} {
+		if arrowTypeForOID(oid) == nil {
+			t.Errorf("OID %d should have arrow type", oid)
+		}
+	}
+}
+
+func TestUploadParquetTyped(t *testing.T) {
+	m := &mockS3{bucket: "test"}
+	rows := [][]any{{"a", int32(1)}, {"b", int32(2)}}
+	oids := []uint32{25, 23}
+	if err := m.UploadParquetTyped(context.Background(), "s3://test/prefix", oids, rows); err != nil {
+		t.Fatal(err)
+	}
+	if m.uploads != 1 {
+		t.Errorf("uploads %d want 1", m.uploads)
+	}
+}
