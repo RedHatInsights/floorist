@@ -875,3 +875,33 @@ func TestS3UploadParquetStreamMockSuccess(t *testing.T) {
 		t.Fatalf("UploadParquetStream %v", err)
 	}
 }
+
+func TestUploadParquetStreamWithMockS3APIOK(t *testing.T) {
+	c := &S3Client{bucket: "test", client: &mockS3API{}}
+	rows := [][]any{{"a", int32(1)}, {"b", int32(2)}, {"c", int32(3)}}
+	if err := c.UploadParquetStream(context.Background(), "s3://test/prefix", rows); err != nil {
+		t.Fatalf("UploadParquetStream %v", err)
+	}
+}
+
+func TestDBQueryMockSuccess(t *testing.T) {
+	db := &mockDB{rows: [][]any{{"x", 1}, {"y", 2}}}
+	rows, err := db.Query(context.Background(), "SELECT 1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rows.Next() {
+		t.Error("Next")
+	}
+	vals, _ := rows.Values()
+	if vals[0] != "x" {
+		t.Errorf("Values %v", vals)
+	}
+	if len(rows.FieldDescriptions()) != 1 {
+		t.Error("FieldDescriptions")
+	}
+	rows.Close()
+	if rows.Err() != nil {
+		t.Error("Err")
+	}
+}
