@@ -634,6 +634,9 @@ func (m *mockS3API) ListObjectsV2(ctx context.Context, input *s3.ListObjectsV2In
 	return &s3.ListObjectsV2Output{}, m.listErr
 }
 func (m *mockS3API) PutObject(ctx context.Context, input *s3.PutObjectInput, opts ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
+	if input.Body != nil {
+		_, _ = io.Copy(io.Discard, input.Body)
+	}
 	return &s3.PutObjectOutput{}, m.putErr
 }
 
