@@ -552,3 +552,38 @@ func TestRunSuccessMock(t *testing.T) {
 	}
 	_ = Run(cfg, f.Name()) // should not panic, error expected due to no DB/S3 but not panic
 }
+
+type mockDB struct {
+	rows [][]any
+	_    int // unused, for mock compat
+}
+
+func (m *mockDB) Ping(ctx context.Context) error { return nil }
+func (m *mockDB) Close(ctx context.Context)      {}
+func (m *mockDB) Query(ctx context.Context, sql string) (Rows, error) {
+	return &mockRows{rows: m.rows, idx: -1}, nil
+}
+
+type mockRows struct {
+	rows [][]any
+	idx  int
+}
+
+func (m *mockRows) Next() bool             { m.idx++; return m.idx < len(m.rows) }
+func (m *mockRows) Values() ([]any, error) { return m.rows[m.idx], nil }
+func (m *mockRows) FieldDescriptions() []FieldDesc {
+	return []FieldDesc{{Name: "col0", DataTypeOID: 25}}
+}
+func (m *mockRows) Close()     {}
+func (m *mockRows) Err() error { return nil }
+
+func TestStreamQueryToS3Mock(t *testing.T) {
+	m := &mockS3{bucket: "test"}
+	db := &mockDB{rows: [][]any{{"a", 1}, {"b", 2}}}
+	if err := streamQueryToS3(context.Background(), m, db, "SELECT 1", "s3://test/prefix", "prefix", 1000); err != nil {
+		t.Fatalf("streamQueryToS3 %v", err)
+	}
+	if m.uploads != 1 {
+		t.Errorf("uploads %d want 1", m.uploads)
+	}
+}

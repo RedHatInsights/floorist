@@ -27,3 +27,26 @@ func (d *DBClient) Ping(ctx context.Context) error {
 func (d *DBClient) Close(_ context.Context) {
 	d.pool.Close()
 }
+
+func (d *DBClient) Query(ctx context.Context, sql string) (Rows, error) {
+	rows, err := d.pool.Query(ctx, sql)
+	if err != nil {
+		return nil, err
+	}
+	return &pgxRows{rows: rows}, nil
+}
+
+type pgxRows struct {
+	rows interface {
+		Next() bool
+		Values() ([]any, error)
+		Close()
+		Err() error
+	}
+}
+
+func (r *pgxRows) Next() bool                     { return r.rows.Next() }
+func (r *pgxRows) Values() ([]any, error)         { return r.rows.Values() }
+func (r *pgxRows) Close()                         { r.rows.Close() }
+func (r *pgxRows) Err() error                     { return r.rows.Err() }
+func (r *pgxRows) FieldDescriptions() []FieldDesc { return nil }
