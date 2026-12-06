@@ -1,8 +1,10 @@
 package exporter
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"testing"
 	"time"
@@ -956,4 +958,67 @@ func TestS3UploadParquetEmptyRows(t *testing.T) {
 	if err := c.UploadParquet(context.Background(), "s3://test/prefix", [][]any{{}}); err != nil {
 		t.Errorf("UploadParquet empty row %v", err)
 	}
+}
+
+func TestDBCloseWithMockPool(t *testing.T) {
+	cfg := &Config{
+		BucketName: "test", BucketRegion: "us-east-1", BucketAccessKey: "k",
+		BucketSecretKey: "s", BucketEndpoint: "http://127.0.0.1:4566",
+	}
+	c, err := NewS3Client(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("NewS3Client %v", err)
+	}
+	if c.Bucket() != "test" {
+		t.Error("bucket")
+	}
+	if err := c.Cleanup(context.Background(), "s3://test/prefix"); err != nil {
+		t.Errorf("Cleanup %v", err)
+	}
+}
+
+func TestUploadParquetTypedWithMockS3APIAndOIDs(t *testing.T) {
+	c := &S3Client{bucket: "test", client: &mockS3API{}}
+	rows := [][]any{{"hello", int32(42), int64(100)}, {"world", int32(100), int64(200)}}
+	oids := []uint32{25, 23, 20} // TEXT, INT4, INT8
+	if err := c.UploadParquetTyped(context.Background(), "s3://test/prefix", oids, rows); err != nil {
+		t.Fatalf("UploadParquetTyped %v", err)
+	}
+}
+
+func TestUploadParquetProducesParquetBytes(t *testing.T) {
+	captured := &bytes.Buffer{}
+	mock := &mockS3APIWithCapture{buf: captured}
+	c := &S3Client{bucket: "test", client: mock}
+	rows := [][]any{{"a", int32(1)}, {"b", int32(2)}}
+	if err := c.UploadParquet(context.Background(), "s3://test/prefix", rows); err != nil {
+		t.Fatalf("UploadParquet %v", err)
+	}
+	if captured.Len() == 0 {
+		t.Error("parquet bytes empty")
+	}
+	if !bytes.Contains(captured.Bytes(), []byte("PAR1")) {
+		t.Error("parquet should contain PAR1 magic")
+	}
+}
+
+type mockS3APIWithCapture struct {
+	buf     *bytes.Buffer
+	headErr error
+	listErr error
+}
+
+func (m *mockS3APIWithCapture) HeadBucket(ctx context.Context, input *s3.HeadBucketInput, opts ...func(*s3.Options)) (*s3.HeadBucketOutput, error) { //nolint:lll
+	return nil, m.headErr
+}
+func (m *mockS3APIWithCapture) ListObjectsV2(ctx context.Context, input *s3.ListObjectsV2Input,
+	opts ...func(*s3.Options)) (*s3.ListObjectsV2Output, error) { //nolint:lll
+	return &s3.ListObjectsV2Output{}, m.listErr
+}
+func (m *mockS3APIWithCapture) PutObject(ctx context.Context, input *s3.PutObjectInput,
+	opts ...func(*s3.Options)) (*s3.PutObjectOutput, error) { //nolint:lll
+	if input.Body != nil {
+		io.Copy(m.buf, input.Body)
+	}
+	return &s3.PutObjectOutput{}, nil
 }
