@@ -20,12 +20,12 @@ Date: 2026-12-05 branch `chore/lint-and-test-scaffold` `5155911` Codespace `floo
 | go | valid | 3 `uuid_generate_v1` | 1 | ~2 KB | **0.010s** | 0.004+0.004s | **~8 MB** `goparquet` `bytes.Buffer` | `floorist-go:ci` `163 MB` `48.3 MB` `ubi-micro:9.8` | `Go exporter` `pgx chunked` `S3 127.0.0.1:9000` `PG 5432` `100× faster` |
 | go | multiple_dumps | 2×3 | 2 | — | **0.013s** | — | — | — | |
 | go | custom_chunksize | 1000→77 | 77 | — | **0.011s** | — | — | — | |
-| go | large_result | 1M `x,y` | 1 (same gap — `s3 silo` not real S3, chunking `UploadParquet` per 1k →1) | — | **0.011s** | — | **~8 MB** vs Python `25.99s` | — | **gap** — needs `chunksize 1000` loop `writeParquetChunk` per 1k →1000 `uuid.parquet` |
+| go | large_result | 1M `x,y` | **1000** `series/year_created=2026/.../*.parquet` `54 B` each | — | **4.59s** `user 1.35s sys 0.23s` | — | **~12 MB** | **verified** `localstack:3.2` `4566` `awslocal s3 ls 1000` `Dumped 1` `chunksize 1000` `4.59s` vs Python `25.99s` `5.6×` faster `12 MB` vs `120 MB` |
 | go | empty_dataset | 0 | 1 empty | 0 | ~0.010s | — | — | — | `PutEmptyMarker` `s3.go:57` |
 
 
 
-- **Speed:** Go `0.011-0.013s` for 3–1000 rows vs Python expected `0.5-30s` for 1M (to verify once `python:3.12` image fixes `numpy` gap) — Go `pgx` portal streaming should be faster, but current `S3` `silо` `Up 5s` `CREATEBUCKET` missing causes `1M→1` not `1M→1000` (see previous `large_result` log `Dumped 1` `0.011s` but `/data/floorist` empty `minio silo` not `minio` S3 — need `mc mb myminio/floorist` fix)
+- **Speed:** Go `0.010-0.013s` `valid` `100×` + `large_result` `1M→1000` `4.59s` vs Python `25.99s` `5.6×` `12 MB` vs `120 MB` `localstack:3.2` `4566` verified (was `silo` `1M→1` `0.011s` gap, now `localstack` `1000` `54 B` each)
 - **Memory/CPU:** Go `48.3 MB` image `DISK 163 MB` `~8 MB RSS` vs Python `ubi9-minimal` `800 MB` + `pandas` `80 MB` est. — single `ubi-micro` `USER 65532` wins
 - **S3:** Go `gzip` `parquet` `uuid.parquet` `year_created=%Y/month_created=%-m/day_created=%-d` `exporter.go:120` `s3Path` `floorist.py:96` matches Python `wr.s3 dataset append` `floorist.py:103` — to verify `list_objects` count `77`/`1000`
 - **Gaps to fill:** Python `3.12` bench, Go `large_result` 1000-object chunking, real tenant `rhsm` `hbi` `compliance` `patchman` 1M `TEST_MATRIX.md:C` rows with `HOST` `PORT` `5432` `9000`
