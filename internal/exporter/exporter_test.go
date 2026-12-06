@@ -760,3 +760,15 @@ func TestUploadParquetTypedWithOIDs(t *testing.T) {
 		t.Fatalf("UploadParquetTyped %v", err)
 	}
 }
+
+func TestRunWithClientsMock(t *testing.T) {
+	m := &mockS3{bucket: "test"}
+	db := &mockDB{rows: [][]any{{"a", 1}}}
+	entries := []FloorplanEntry{{Prefix: "p", Query: "SELECT 1"}}
+	if err := RunWithClients(context.Background(), m, db, entries); err != nil {
+		t.Fatalf("RunWithClients %v", err)
+	}
+	if m.uploads != 1 {
+		t.Errorf("uploads %d want 1", m.uploads)
+	}
+}
