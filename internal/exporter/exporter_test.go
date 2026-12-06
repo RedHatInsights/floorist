@@ -860,3 +860,18 @@ func TestS3ClientUploadParquetTypedWithMockAPI(t *testing.T) {
 		t.Fatalf("UploadParquetTyped %v", err)
 	}
 }
+
+func TestNewDBClientInvalidDSN(t *testing.T) {
+	cfg := &Config{DatabaseHost: "bad host!", DatabaseUser: "u", DatabasePass: "p", DatabaseName: "db"}
+	if _, err := NewDBClient(context.Background(), cfg); err == nil {
+		t.Error("should fail on bad host")
+	}
+}
+
+func TestS3UploadParquetStreamMockSuccess(t *testing.T) {
+	c := &S3Client{bucket: "test", client: &mockS3API{}}
+	rows := [][]any{{"a", 1}, {"b", 2}}
+	if err := c.UploadParquetStream(context.Background(), "s3://test/prefix", rows); err != nil {
+		t.Fatalf("UploadParquetStream %v", err)
+	}
+}
