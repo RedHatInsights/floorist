@@ -928,3 +928,18 @@ func TestRunWithClientsEmpty(t *testing.T) {
 	entries := []FloorplanEntry{}
 	_ = RunWithClients(context.Background(), m, db, entries) // should not panic on empty entries (dumped 0/0)
 }
+
+func TestDBQueryWithInvalidSQL(t *testing.T) {
+	cfg := &Config{DatabaseHost: "bad host!", DatabaseUser: "u", DatabasePass: "p", DatabaseName: "db"}
+	if _, err := NewDBClient(context.Background(), cfg); err == nil {
+		t.Error("should fail on bad host")
+	}
+}
+
+func TestS3UploadParquetStreamWithData(t *testing.T) {
+	c := &S3Client{bucket: "test", client: &mockS3API{}}
+	rows := [][]any{{"a", int32(1)}, {"b", int32(2)}}
+	if err := c.UploadParquetStream(context.Background(), "s3://test/prefix", rows); err != nil {
+		t.Fatalf("UploadParquetStream %v", err)
+	}
+}
