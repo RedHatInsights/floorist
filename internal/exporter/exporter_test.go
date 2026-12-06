@@ -729,3 +729,17 @@ func TestUploadParquetWithData(t *testing.T) {
 		t.Errorf("uploads %d want 1", m.uploads)
 	}
 }
+
+func TestS3ClientVerifyWithMockAPIFallback(t *testing.T) {
+	c := &S3Client{bucket: "test", client: &mockS3API{headErr: fmt.Errorf("AccessDenied"), listErr: nil}}
+	if err := c.Verify(context.Background()); err != nil {
+		t.Errorf("Verify fallback should succeed, got %v", err)
+	}
+}
+
+func TestS3ClientPutEmptyMarkerWithMock(t *testing.T) {
+	c := &S3Client{bucket: "test", client: &mockS3API{}}
+	if err := c.PutEmptyMarker(context.Background(), "empty/prefix"); err != nil {
+		t.Errorf("PutEmptyMarker %v", err)
+	}
+}
