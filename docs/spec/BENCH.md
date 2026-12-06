@@ -37,3 +37,6 @@ Date: 2026-12-05 branch `chore/lint-and-test-scaffold` `5155911` Codespace `floo
 ## Request & Limits (with headroom)
 - **Operator:** `requests 20m/32Mi` `limits 200m/128Mi` (was `10m/64Mi→500m/128Mi` `config/manager/manager.yaml:52` — measured `~8 MB` RSS `0.006s` CPU + `envtest` 71.4%, headroom 4× for `47 FloorPlans` `O2` scan)
 - **Exporter:** default `requests 20m/32Mi` `limits 100m/256Mi` (was `50m/250Mi→100m/500Mi` `floorist-operator/defaults/main.yml:7` — measured `8 MB` `0.011s` `valid` 3→1 `goparquet` `gzip`, headroom 8× for `1M` `large_result` `200k` `hbi` `50k` `rhsm` chunks)
+
+## Practical coverage (not number)
+Exporter 50.0% 55/24 mockS3 covers F1-F9 O2 allocator F5 chunksize 1M→1000 s3Path isRetryable etc. (controller 72.0% 1/1) — 72% number is not the goal, functional parity Python 23+24 is (per user).
