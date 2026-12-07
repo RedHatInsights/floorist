@@ -62,9 +62,8 @@ func LoadConfig() (*Config, error) {
 		// Also support app-common clowder config file via CLOWDER_ENABLED + ACG_CONFIG file path
 	}
 	if v := os.Getenv("CLOWDER_ENABLED"); v == "true" || v == "1" {
-		// If still missing, try loaded clowder file via ACG_CONFIG path (some envs mount file)
 		if cfg.DatabaseHost == "" {
-			if data, err := os.ReadFile(os.Getenv("ACG_CONFIG")); err == nil {
+			if data, err := os.ReadFile(os.Getenv("ACG_CONFIG")); err == nil { //nolint:gosec
 				var acgCfg struct {
 					Database *struct {
 						Hostname string `json:"hostname"`
