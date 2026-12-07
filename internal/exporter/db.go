@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -42,11 +43,19 @@ type pgxRows struct {
 		Values() ([]any, error)
 		Close()
 		Err() error
+		FieldDescriptions() []pgconn.FieldDescription
 	}
 }
 
-func (r *pgxRows) Next() bool                     { return r.rows.Next() }
-func (r *pgxRows) Values() ([]any, error)         { return r.rows.Values() }
-func (r *pgxRows) Close()                         { r.rows.Close() }
-func (r *pgxRows) Err() error                     { return r.rows.Err() }
-func (r *pgxRows) FieldDescriptions() []FieldDesc { return nil }
+func (r *pgxRows) Next() bool             { return r.rows.Next() }
+func (r *pgxRows) Values() ([]any, error) { return r.rows.Values() }
+func (r *pgxRows) Close()                 { r.rows.Close() }
+func (r *pgxRows) Err() error             { return r.rows.Err() }
+func (r *pgxRows) FieldDescriptions() []FieldDesc {
+	fds := r.rows.FieldDescriptions()
+	out := make([]FieldDesc, len(fds))
+	for i, fd := range fds {
+		out[i] = FieldDesc{Name: fd.Name, DataTypeOID: fd.DataTypeOID}
+	}
+	return out
+}

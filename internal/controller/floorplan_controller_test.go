@@ -21,10 +21,13 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
+	"gopkg.in/yaml.v2"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	metricsv1alpha1 "github.com/RedHatInsights/floorist/api/v1alpha1"
@@ -81,8 +84,20 @@ var _ = Describe("FloorPlan Controller", func() {
 				NamespacedName: typeNamespacedName,
 			})
 			Expect(err).NotTo(HaveOccurred())
-			// TODO(user): Add more specific assertions depending on your controller's reconciliation logic.
-			// Example: If you expect a certain status condition after reconciliation, verify it here.
+
+			By("Verifying ConfigMap YAML is valid and escaped")
+			cm := &corev1.ConfigMap{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: resourceName + "-floorplan", Namespace: "default"}, cm)).To(Succeed())
+			Expect(cm.Data["floorplan.yaml"]).To(ContainSubstring("prefix:"))
+			var parsed []map[string]interface{}
+			Expect(yaml.Unmarshal([]byte(cm.Data["floorplan.yaml"]), &parsed)).To(Succeed())
+			Expect(parsed[0]["prefix"]).To(Equal("insights/test"))
+
+			By("Verifying CronJob runs /exporter not /operator")
+			cron := &batchv1.CronJob{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "floorist-" + resourceName + "-exporter", Namespace: "default"}, cron)).To(Succeed())
+			Expect(cron.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Command).To(Equal([]string{"/exporter"}))
+			Expect(cron.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Image).To(ContainSubstring("floorist"))
 		})
 	})
 })
