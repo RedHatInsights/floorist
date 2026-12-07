@@ -164,6 +164,15 @@ func (r *FloorPlanReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		}
 	}
 
+	// Validate queries: prefix and query must be non-empty (CRD validation covers API, but handle existing invalid CRs)
+	for i, q := range fp.Spec.Queries {
+		if q.Prefix == "" {
+			return ctrl.Result{}, fmt.Errorf("query %d: prefix must not be empty (would create bucket-root path)", i)
+		}
+		if q.Query == "" {
+			return ctrl.Result{}, fmt.Errorf("query %d: query must not be empty", i)
+		}
+	}
 	// O3: ConfigMap {{name}}-floorplan — use yaml.Marshal to correctly escape multiline SQL and YAML-sensitive text.
 	type cmEntry struct {
 		Prefix    string `yaml:"prefix"`

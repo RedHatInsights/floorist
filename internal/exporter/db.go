@@ -3,6 +3,7 @@ package exporter
 import (
 	"context"
 	"fmt"
+	"os"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -13,7 +14,18 @@ type DBClient struct {
 }
 
 func NewDBClient(ctx context.Context, cfg *Config) (*DBClient, error) {
-	dsn := fmt.Sprintf("postgres://%s:%s@%s/%s?sslmode=disable", cfg.DatabaseUser, cfg.DatabasePass, cfg.DatabaseHost, cfg.DatabaseName)
+	sslMode := cfg.DatabaseSSLMode
+	if sslMode == "" {
+		sslMode = "disable"
+		// In Clowder, ACG_CONFIG provides sslMode; respect PGSSLMODE env if set
+		if v := os.Getenv("PGSSLMODE"); v != "" {
+			sslMode = v
+		} else if isClowderEnabled() {
+			// Clowder databases typically require TLS; prior Python used libpq default (prefer) without forcing disable
+			sslMode = "require"
+		}
+	}
+	dsn := fmt.Sprintf("postgres://%s:%s@%s/%s?sslmode=%s", cfg.DatabaseUser, cfg.DatabasePass, cfg.DatabaseHost, cfg.DatabaseName, sslMode)
 	pool, err := pgxpool.New(ctx, dsn)
 	if err != nil {
 		return nil, fmt.Errorf("pgx pool: %w", err)
@@ -58,4 +70,14 @@ func (r *pgxRows) FieldDescriptions() []FieldDesc {
 		out[i] = FieldDesc{Name: fd.Name, DataTypeOID: fd.DataTypeOID}
 	}
 	return out
+}
+
+func isClowderEnabled() bool {
+	if v := os.Getenv("CLOWDER_ENABLED"); v == "true" || v == "1" {
+		return true
+	}
+	if v := os.Getenv("ACG_CONFIG"); v != "" {
+		return true
+	}
+	return false
 }
