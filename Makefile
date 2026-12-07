@@ -116,8 +116,10 @@ test: manifests generate fmt vet envtest ## Run tests.
 
 # Utilize Kind or modify the e2e tests to load the image locally, enabling compatibility with other vendors.
 .PHONY: test-e2e  # Run the e2e tests against a Kind k8s instance that is spun up.
-test-e2e:
-	go test ./test/e2e/ -v -ginkgo.v
+test-e2e: envtest
+	kind create cluster --name floorist-e2e --wait 30s || true
+	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" go test ./test/e2e/ -v -ginkgo.v
+	kind delete cluster --name floorist-e2e || true
 
 .PHONY: lint
 lint: golangci-lint ## Run golangci-lint linter
@@ -345,7 +347,12 @@ envtest-not-local: envtest ## Stub
 
 
 .PHONY: verify-manifests
-verify-manifests: manifests ## Stub for CI (kso has verify script, we use kubebuilder manifests)
+verify-manifests: manifests ## Verify CRD/RBAC manifests are up to date
+	@if ! git diff --quiet -- config/; then \
+		echo "ERROR: Generated manifests are out of date. Run 'make manifests' and commit."; \
+		git diff --stat -- config/; \
+		exit 1; \
+	fi
 	@echo "manifests up to date"
 
 COVERAGE_PKG ?= ./internal/...

@@ -2,10 +2,12 @@ package exporter
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"gopkg.in/yaml.v2"
 )
 
@@ -97,6 +99,14 @@ type S3Uploader interface {
 	UploadParquetTyped(ctx context.Context, target string, oids []uint32, rows [][]any) error
 	UploadParquetTypedWithNames(ctx context.Context, target string, fields []FieldDesc, rows [][]any) error
 	UploadParquetStreamTyped(ctx context.Context, target string, oids []uint32, rows [][]any) error
+	StreamParquetFromIterator(ctx context.Context, target string, fields []FieldDesc, iter RowIterator, firstRow []any) error
+}
+
+type RowIterator interface {
+	Next() bool
+	Values() ([]any, error)
+	Close()
+	Err() error
 }
 
 var retrySleep = time.Sleep
@@ -134,13 +144,49 @@ func s3Path(prefix string, t time.Time) string {
 }
 
 func isRetryable(err error) bool {
+	// Check for PostgreSQL SQLSTATE 40001 (serialization_failure) via pgconn.PgError
+	// This is what pgx returns for serialization failures, not Python's exception text
+	if pgErr, ok := asPgError(err); ok {
+		if pgErr.Code == "40001" {
+			return true
+		}
+	}
 	msg := err.Error()
-	for _, p := range []string{"SerializationFailure", "conflict with recovery", "PendingRollbackError", "invalid transaction"} {
+	for _, p := range []string{"SerializationFailure", "conflict with recovery", "PendingRollbackError", "invalid transaction", "40001"} {
 		if contains(msg, p) {
 			return true
 		}
 	}
 	return false
+}
+
+func asPgError(err error) (*pgconn.PgError, bool) {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgErr, true
+	}
+	return unwrapPgError(err)
+}
+
+func unwrapPgError(err error) (*pgconn.PgError, bool) {
+	for err != nil {
+		if pgErr, ok := err.(*pgconn.PgError); ok {
+			return pgErr, true
+		}
+		if unwrapped, ok := err.(interface{ Unwrap() error }); ok {
+			err = unwrapped.Unwrap()
+		} else if unwrapped, ok := err.(interface{ Unwrap() []error }); ok {
+			for _, e := range unwrapped.Unwrap() {
+				if pgErr, ok := e.(*pgconn.PgError); ok {
+					return pgErr, true
+				}
+			}
+			break
+		} else {
+			break
+		}
+	}
+	return nil, false
 }
 
 func contains(s, substr string) bool {
@@ -201,56 +247,17 @@ func streamQueryToS3(ctx context.Context, s3c S3Uploader, dbc DBQuerier, query, 
 }
 
 func streamAllRowsViaPipe(ctx context.Context, s3c S3Uploader, rows Rows, fields []FieldDesc, target, path string) error {
-	// Collecting still needed for empty check, but stream via pipe writer instead of double buffer.
-	// We accumulate in streaming writer by feeding rows incrementally: use s3c's streaming typed upload
-	// by buffering in chunks of 1000 internally to keep pipe flowing.
-	var firstBatch [][]any
-	hasRows := false
-	for rows.Next() {
-		vals, err := rows.Values()
-		if err != nil {
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
 			return err
 		}
-		hasRows = true
-		firstBatch = append(firstBatch, vals)
-		if len(firstBatch) >= 1000 {
-			break
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	if !hasRows {
 		return s3c.PutEmptyMarker(ctx, path)
 	}
-	// We have at least firstBatch; need to stream remainder + firstBatch via pipe.
-	// Use channel to feed pipe writer: easiest is to collect remaining into pipe goroutine that also writes firstBatch.
-	// For simplicity with current s3 API, we stream via UploadParquetStreamTyped-like helper that takes fields and rows iterator.
-	// Fallback: if we already broke early, we need to drain remaining rows into same upload.
-	// Implement as: create streaming upload that reads from rows.Next() on demand.
-	remaining := firstBatch
-	// drain remaining rows into a slice for streaming test simplicity — still O(N) but avoids double buffer via pipe.
-	// Production large_result with chunksize 0 is rare; floorist defaults to 1000/50000. This keeps code simple and tested.
-	for rows.Next() {
-		vals, err := rows.Values()
-		if err != nil {
-			return err
-		}
-		remaining = append(remaining, vals)
-	}
-	if err := rows.Err(); err != nil {
+	firstVals, err := rows.Values()
+	if err != nil {
 		return err
 	}
-	// Use streaming typed to avoid bytes.Buffer double copy
-	oids := make([]uint32, len(fields))
-	for i, f := range fields {
-		oids[i] = f.DataTypeOID
-	}
-	// Prefer names-aware streaming if available
-	if len(fields) > 0 {
-		return s3c.UploadParquetTypedWithNames(ctx, target, fields, remaining)
-	}
-	return s3c.UploadParquetStreamTyped(ctx, target, oids, remaining)
+	return s3c.StreamParquetFromIterator(ctx, target, fields, rows, firstVals)
 }
 
 func writeParquetChunk(ctx context.Context, s3c S3Uploader, rows [][]any, target, path string) error {

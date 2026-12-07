@@ -215,6 +215,10 @@ func (m *mockS3) UploadParquetStreamTyped(ctx context.Context, target string, oi
 	m.uploads++
 	return nil
 }
+func (m *mockS3) StreamParquetFromIterator(ctx context.Context, target string, fields []FieldDesc, iter RowIterator, firstRow []any) error {
+	m.uploads++
+	return nil
+}
 
 func TestWriteParquetEmptyResult_Marker(t *testing.T) {
 	m := &mockS3{bucket: "test"}
@@ -1350,6 +1354,10 @@ func (m *mockS3FailCleanup) UploadParquetTypedWithNames(ctx context.Context, tar
 	return nil
 }
 func (m *mockS3FailCleanup) UploadParquetStreamTyped(ctx context.Context, target string, oids []uint32, rows [][]any) error {
+	m.uploads++
+	return nil
+}
+func (m *mockS3FailCleanup) StreamParquetFromIterator(ctx context.Context, target string, fields []FieldDesc, iter RowIterator, firstRow []any) error { //nolint:lll
 	m.uploads++
 	return nil
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/apache/arrow/go/v18/arrow"
 	_ "github.com/apache/arrow/go/v18/arrow/array"
@@ -120,12 +121,15 @@ func (c *S3Client) Cleanup(ctx context.Context, target string) error {
 			}
 			for i := 0; i < len(ids); i += 1000 {
 				end := min(i+1000, len(ids))
-				_, err := c.client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+				resp, err := c.client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
 					Bucket: aws.String(c.bucket),
 					Delete: &types.Delete{Objects: ids[i:end]},
 				})
 				if err != nil {
 					return fmt.Errorf("cleanup delete %s: %w", prefix, err)
+				}
+				if resp != nil && len(resp.Errors) > 0 {
+					return fmt.Errorf("cleanup delete %s: %d errors, first %s/%s", prefix, len(resp.Errors), aws.ToString(resp.Errors[0].Key), aws.ToString(resp.Errors[0].Message)) //nolint:lll
 				}
 			}
 		}
@@ -204,23 +208,48 @@ func sanitizeFieldName(s string) string {
 	return string(b)
 }
 
+func uniqueFieldNames(fields []FieldDesc) []string {
+	seen := make(map[string]int)
+	names := make([]string, len(fields))
+	for i, f := range fields {
+		base := sanitizeFieldName(f.Name)
+		if base == "" {
+			base = "col"
+		}
+		if cnt, ok := seen[base]; ok {
+			cnt++
+			seen[base] = cnt
+			// Generate stable unique suffix: base_2, base_3, etc.
+			names[i] = fmt.Sprintf("%s_%d", base, cnt+1)
+			// Ensure even the new name doesn't collide (in case base_2 already exists)
+			for seen[names[i]] > 0 {
+				cnt++
+				seen[base] = cnt
+				names[i] = fmt.Sprintf("%s_%d", base, cnt+1)
+			}
+			seen[names[i]] = 1
+		} else {
+			seen[base] = 1
+			names[i] = base
+		}
+	}
+	return names
+}
+
 func parquetSchemaFromFields(fields []FieldDesc) *parquetschema.SchemaDefinition {
 	if len(fields) == 0 {
 		return nil
 	}
+	names := uniqueFieldNames(fields)
 	var sb strings.Builder
 	sb.WriteString("message floorist {")
-	for _, f := range fields {
-		name := sanitizeFieldName(f.Name)
-		if name == "" {
-			name = "col"
-		}
+	for i, f := range fields {
+		name := names[i]
 		typ := parquetTypeForOID(f.DataTypeOID)
 		sb.WriteString(" optional ")
 		sb.WriteString(typ)
 		sb.WriteString(" ")
 		sb.WriteString(name)
-		// String types get UTF8 logical annotation after name
 		if typ == "binary" {
 			sb.WriteString(" (UTF8)")
 		}
@@ -282,22 +311,20 @@ func (c *S3Client) uploadParquetStreamWithFields(ctx context.Context, target str
 		} else {
 			fw = goparquet.NewFileWriter(pw, goparquet.WithCompressionCodec(parquet.CompressionCodec_GZIP))
 		}
+		names := uniqueFieldNames(fields)
 		for _, row := range rows {
 			rec := make(map[string]any, len(row))
 			for i, v := range row {
 				name := ""
-				if i < len(fields) {
+				if i < len(names) {
+					name = names[i]
+				} else if i < len(fields) {
 					name = sanitizeFieldName(fields[i].Name)
 				}
 				if name == "" {
 					name = fmt.Sprintf("col%d", i)
 				}
-				// Stringify for binary columns to avoid type mismatch (e.g., int -> binary)
-				if i < len(fields) && fields[i].DataTypeOID == 25 && v != nil {
-					if _, ok := v.(string); !ok {
-						v = fmt.Sprintf("%v", v)
-					}
-				}
+				v = convertValueForParquet(v, fields[i].DataTypeOID)
 				rec[name] = v
 			}
 			if err := fw.AddData(rec); err != nil {
@@ -374,6 +401,193 @@ func (c *S3Client) UploadParquetTyped(ctx context.Context, target string, oids [
 	return c.UploadParquetTypedWithNames(ctx, target, fields, rows)
 }
 
+func convertValueForParquet(v any, oid uint32) any { //nolint:gocyclo
+	if v == nil {
+		return nil
+	}
+	switch oid {
+	case 2950: // UUID
+		switch val := v.(type) {
+		case [16]byte:
+			return uuid.UUID(val).String()
+		case []byte:
+			if len(val) == 16 {
+				var b [16]byte
+				copy(b[:], val)
+				return uuid.UUID(b).String()
+			}
+			return string(val)
+		case string:
+			return val
+		default:
+			return fmt.Sprintf("%v", v)
+		}
+	case 1114, 1184: // TIMESTAMP
+		if tm, ok := v.(time.Time); ok {
+			return tm.Unix()
+		}
+		return v
+	case 1082: // DATE
+		if tm, ok := v.(time.Time); ok {
+			return tm.Format("2006-01-02")
+		}
+		return v
+	case 21: // INT2
+		switch val := v.(type) {
+		case int16:
+			return val
+		case int32:
+			return int16(val) //nolint:gosec
+		case int64:
+			return int16(val) //nolint:gosec
+		case int:
+			return int16(val) //nolint:gosec
+		default:
+			return v
+		}
+	case 23: // INT4
+		switch val := v.(type) {
+		case int32:
+			return val
+		case int:
+			return int32(val) //nolint:gosec
+		case int64:
+			return int32(val) //nolint:gosec
+		case int16:
+			return int32(val) //nolint:gosec
+		default:
+			return v
+		}
+	case 20: // INT8
+		switch val := v.(type) {
+		case int64:
+			return val
+		case int:
+			return int64(val)
+		case int32:
+			return int64(val)
+		default:
+			return v
+		}
+	case 700: // FLOAT4
+		switch val := v.(type) {
+		case float32:
+			return val
+		case float64:
+			return float32(val)
+		default:
+			return v
+		}
+	case 701: // FLOAT8
+		switch val := v.(type) {
+		case float64:
+			return val
+		case float32:
+			return float64(val)
+		default:
+			return v
+		}
+	case 25, 1043: // TEXT, VARCHAR
+		if s, ok := v.(string); ok {
+			return s
+		}
+		if b, ok := v.([]byte); ok {
+			return string(b)
+		}
+		return fmt.Sprintf("%v", v)
+	case 16: // BOOL
+		if b, ok := v.(bool); ok {
+			return b
+		}
+		return v
+	default:
+		if b, ok := v.([16]byte); ok {
+			return uuid.UUID(b).String()
+		}
+		if b, ok := v.([]byte); ok {
+			return string(b)
+		}
+		return v
+	}
+}
+
+func (c *S3Client) StreamParquetFromIterator(ctx context.Context, target string, fields []FieldDesc, iter RowIterator, firstRow []any) error { //nolint:lll
+	names := uniqueFieldNames(fields)
+	schema := parquetSchemaFromFields(fields)
+	pr, pw := io.Pipe()
+	errCh := make(chan error, 1)
+	go func() {
+		defer func() { _ = pw.Close() }()
+		defer iter.Close()
+		var fw *goparquet.FileWriter
+		if schema != nil {
+			fw = goparquet.NewFileWriter(pw, goparquet.WithCompressionCodec(parquet.CompressionCodec_GZIP), goparquet.WithSchemaDefinition(schema))
+		} else {
+			fw = goparquet.NewFileWriter(pw, goparquet.WithCompressionCodec(parquet.CompressionCodec_GZIP))
+		}
+		// Write first row
+		if firstRow != nil {
+			rec := make(map[string]any, len(firstRow))
+			for i, v := range firstRow {
+				name := ""
+				if i < len(names) {
+					name = names[i]
+				}
+				if name == "" {
+					name = fmt.Sprintf("col%d", i)
+				}
+				v = convertValueForParquet(v, fields[i].DataTypeOID)
+				rec[name] = v
+			}
+			if err := fw.AddData(rec); err != nil {
+				errCh <- err
+				return
+			}
+		}
+		for iter.Next() {
+			vals, err := iter.Values()
+			if err != nil {
+				errCh <- err
+				return
+			}
+			rec := make(map[string]any, len(vals))
+			for i, v := range vals {
+				name := ""
+				if i < len(names) {
+					name = names[i]
+				}
+				if name == "" {
+					name = fmt.Sprintf("col%d", i)
+				}
+				if i < len(fields) {
+					v = convertValueForParquet(v, fields[i].DataTypeOID)
+				}
+				rec[name] = v
+			}
+			if err := fw.AddData(rec); err != nil {
+				errCh <- err
+				return
+			}
+		}
+		if err := iter.Err(); err != nil {
+			errCh <- err
+			return
+		}
+		if err := fw.Close(); err != nil {
+			errCh <- err
+			return
+		}
+		errCh <- nil
+	}()
+	key := c.keyFromTarget(target)
+	keyFull := key + "/" + uuid.NewString() + ".parquet"
+	_, err := c.client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(c.bucket), Key: aws.String(keyFull), Body: pr})
+	if err != nil {
+		return err
+	}
+	return <-errCh
+}
+
 func (c *S3Client) UploadParquetTypedWithNames(ctx context.Context, target string, fields []FieldDesc, rows [][]any) error {
 	if len(rows) == 0 {
 		return nil
@@ -386,16 +600,21 @@ func (c *S3Client) UploadParquetTypedWithNames(ctx context.Context, target strin
 	} else {
 		fw = goparquet.NewFileWriter(buf, goparquet.WithCompressionCodec(parquet.CompressionCodec_GZIP))
 	}
+	names := uniqueFieldNames(fields)
 	for _, row := range rows {
 		rec := make(map[string]any, len(row))
 		for i, v := range row {
 			name := ""
-			if i < len(fields) {
+			if i < len(names) {
+				name = names[i]
+			} else if i < len(fields) {
 				name = sanitizeFieldName(fields[i].Name)
 			}
 			if name == "" {
 				name = fmt.Sprintf("col%d", i)
 			}
+			// Convert pgx types to parquet-compatible types by OID
+			v = convertValueForParquet(v, fields[i].DataTypeOID)
 			rec[name] = v
 		}
 		if err := fw.AddData(rec); err != nil {
