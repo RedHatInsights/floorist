@@ -32,9 +32,15 @@ type ObjectStoreSpec struct {
 	SecretName string `json:"secretName"`
 }
 
-// FlooristQuery defines prefix+query+chunksize (x-kubernetes-preserve-unknown-fields)
+// FlooristQuery defines prefix+query+chunksize
 type FlooristQuery struct {
-	Prefix    string `json:"prefix"`
+	// Prefix is the S3 prefix for the parquet dataset (required, non-empty).
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	Prefix string `json:"prefix"`
+	// Query is the SQL query to execute (required, non-empty).
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
 	Query     string `json:"query"`
 	Chunksize *int32 `json:"chunksize,omitempty"`
 }
@@ -43,7 +49,10 @@ type FlooristQuery struct {
 type FloorPlanSpec struct {
 	Database    DatabaseSpec    `json:"database"`
 	ObjectStore ObjectStoreSpec `json:"objectStore"`
-	Queries     []FlooristQuery `json:"queries"`
+	// Queries must contain at least one entry with non-empty prefix and query.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinItems=1
+	Queries []FlooristQuery `json:"queries"`
 	// +optional
 	Resources *corev1.ResourceRequirements `json:"resources,omitempty"`
 	// +optional

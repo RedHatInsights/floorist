@@ -64,20 +64,28 @@ spec:
                 - secretName
                 type: object
               queries:
+                description: Queries must contain at least one entry with non-empty
+                  prefix and query.
                 items:
-                  description: FlooristQuery defines prefix+query+chunksize (x-kubernetes-preserve-unknown-fields)
+                  description: FlooristQuery defines prefix+query+chunksize
                   properties:
                     chunksize:
                       format: int32
                       type: integer
                     prefix:
+                      description: Prefix is the S3 prefix for the parquet dataset
+                        (required, non-empty).
+                      minLength: 1
                       type: string
                     query:
+                      description: Query is the SQL query to execute (required, non-empty).
+                      minLength: 1
                       type: string
                   required:
                   - prefix
                   - query
                   type: object
+                minItems: 1
                 type: array
               resources:
                 description: ResourceRequirements describes the compute resource requirements.

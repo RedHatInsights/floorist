@@ -7,6 +7,7 @@ import (
 )
 
 type Config struct {
+	DatabaseSSLMode string
 	BucketName      string
 	BucketRegion    string
 	BucketEndpoint  string
@@ -31,6 +32,7 @@ func LoadConfig() (*Config, error) {
 		DatabaseUser:    os.Getenv("POSTGRESQL_USER"),
 		DatabasePass:    os.Getenv("POSTGRESQL_PASSWORD"),
 		DatabaseName:    os.Getenv("POSTGRESQL_DATABASE"),
+		DatabaseSSLMode: os.Getenv("PGSSLMODE"),
 		FloorplanFile:   os.Getenv("FLOORPLAN_FILE"),
 		LogLevel:        os.Getenv("LOGLEVEL"),
 	}
