@@ -65,6 +65,11 @@ spec:
           - --health-probe-bind-address=:8081
         image: controller:latest
         name: manager
+        env:
+        - name: FLOORIST_IMAGE
+          value: controller:latest
+        - name: FLOORIST_IMAGE_TAG
+          value: latest
         securityContext:
           allowPrivilegeEscalation: false
           capabilities:

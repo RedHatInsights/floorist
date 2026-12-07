@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 
 	"gopkg.in/yaml.v2"
 	batchv1 "k8s.io/api/batch/v1"
@@ -118,11 +119,16 @@ func flooristImage() string {
 	if img == "" {
 		img = "quay.io/redhat-services-prod/insights-management-tenant/insights-floorist/floorist"
 	}
-	tag := os.Getenv("FLOORIST_IMAGE_TAG")
-	if tag == "" {
-		tag = "latest"
+	if tag := os.Getenv("FLOORIST_IMAGE_TAG"); tag != "" {
+		if !strings.Contains(img, ":") {
+			return fmt.Sprintf("%s:%s", img, tag)
+		}
+		return img
 	}
-	return fmt.Sprintf("%s:%s", img, tag)
+	if strings.Contains(img, ":") {
+		return img
+	}
+	return fmt.Sprintf("%s:%s", img, "latest")
 }
 
 func (r *FloorPlanReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -213,6 +219,7 @@ func (r *FloorPlanReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		res := fp.Spec.Resources
 		if res == nil {
 			// Default 20m/32Mi -> 100m/256Mi with headroom (was Python 50m/250Mi -> 100m/500Mi defaults/main.yml:7, bench Go 8 MB vs Python 120 MB)
+			// Intentionally lower than original Python drop-in: Go uses ~15x less memory, verified via BENCH.md
 			res = &corev1.ResourceRequirements{
 				Requests: corev1.ResourceList{corev1.ResourceCPU: mustParseQuantity("20m"), corev1.ResourceMemory: mustParseQuantity("32Mi")},
 				Limits:   corev1.ResourceList{corev1.ResourceCPU: mustParseQuantity("100m"), corev1.ResourceMemory: mustParseQuantity("256Mi")},
