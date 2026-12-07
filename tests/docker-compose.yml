@@ -21,22 +21,23 @@ services:
         - "${PWD}/tests/pg_hba.conf:/pg_hba.conf:z"
         - "${PWD}/tests/enable-extensions.sh:/opt/app-root/src/postgresql-start/enable-extensions.sh:z"
 
-  minio:
-    image: docker.io/pgsty/silo:latest
-    command: server /data
+  localstack:
+    image: localstack/localstack:3.2
+    hostname: localstack
     ports:
-      - 9000:9000
+      - 4566:4566
+      - 4510-4559:4510-4559
     environment:
-      - MINIO_ACCESS_KEY=floorist
-      - MINIO_SECRET_KEY=floorist
+      - SERVICES=s3
+      - DATA_DIR=/tmp/localstack/data
+      - DOCKER_HOST=unix:///var/run/docker.sock
 
   createbucket:
-    image: docker.io/pgsty/mc:latest
+    image: amazon/aws-cli:latest
     depends_on:
-      - minio
-    entrypoint: /bin/sh
+      - localstack
+    entrypoint: sh
     command: -c '
-      until /usr/bin/mc alias set myminio http://minio:9000 floorist floorist >/dev/null; do sleep 1; done ;
-      /usr/bin/mc mb myminio/floorist;
-      /usr/bin/mc anonymous set download myminio/floorist;
+      until aws --endpoint-url=http://localstack:4566 s3 ls 2>&1 | head; do sleep 1; done ;
+      aws --endpoint-url=http://localstack:4566 s3 mb s3://floorist || true;
       exit 0;'

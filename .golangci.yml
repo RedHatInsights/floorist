@@ -1,0 +1,96 @@
+version: "2"
+
+run:
+  allow-parallel-runners: true
+
+linters:
+  default: none
+  enable:
+    - copyloopvar    # catch loop variable capture bugs (Go <1.22 compat)
+    - depguard       # forbid deprecated packages
+    - dupl           # detect copy-pasted code blocks
+    - errcheck       # all errors must be handled
+    - ginkgolinter   # enforce ginkgo best practices in tests
+    - goconst        # flag repeated string literals
+    - gocyclo        # cyclomatic complexity
+    - gosec          # security issues
+    - govet          # go vet checks
+    - ineffassign    # assignments that are never read
+    - lll            # line length
+    - misspell       # common typos
+    - modernize      # suggest idiomatic Go replacements
+    - nakedret       # bare returns in long functions
+    - prealloc       # suggest slice pre-allocation
+    - revive         # opinionated style
+    - staticcheck    # advanced static analysis
+    - unconvert      # unnecessary type conversions
+    - unparam        # unused function parameters
+    - unused         # unused code
+
+  settings:
+    depguard:
+      rules:
+        forbid-sort-pkg:
+          deny:
+            - pkg: sort
+              desc: "Use the slices package instead (Go 1.21+)"
+    gocyclo:
+      min-complexity: 20  # reconcile loops are inherently branchy
+    gosec:
+      excludes:
+        - G101  # hardcoded credentials (false positives on test helpers)
+        - G304  # file path from variable (common in operator config loading)
+        - G404  # weak random (acceptable for non-security use)
+    lll:
+      line-length: 140
+    revive:
+      rules:
+        - name: comment-spacings
+        - name: import-shadowing
+
+  exclusions:
+    generated: lax
+    rules:
+      # Resource builders repeat Kubernetes TypeMeta primitives ("apps/v1",
+      # "Deployment", etc.) by design — suppressing dupl, lll, and goconst there.
+      - linters: [dupl, lll, goconst]
+        path: internal/resources/
+      # CRD type files and controller: lll violations are common in kubebuilder
+      # markers (can't be split) and in method signatures that include the
+      # full type name CostManagementServiceConfigReconciler.
+      - linters: [lll]
+        path: api/
+      - linters: [lll]
+        path: internal/controller/
+      - linters: [lll]
+        path: cmd/
+      # Test files: relax errcheck, gosec, unparam, and goconst.
+      # Repeated string literals in test data are intentional — they are the
+      # actual values under test, not code duplication.
+      - linters: [errcheck, gosec, unparam, goconst, gocyclo, modernize]
+        path: _test\.go
+      # SA5011: staticcheck on Go <1.26 does not recognize t.Fatal as noreturn,
+      # so `if x == nil { t.Fatal(...) }; x.Field` triggers a false positive.
+      - linters: [staticcheck]
+        path: _test\.go
+        text: SA5011
+      # test/utils uses kubectl exec with variable args by design
+      - linters: [gosec]
+        path: test/
+    paths:
+      - third_party$
+      - builtin$
+      - examples$
+      - zz_generated\.
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  exclusions:
+    generated: lax
+    paths:
+      - third_party$
+      - builtin$
+      - examples$
+      - zz_generated\.

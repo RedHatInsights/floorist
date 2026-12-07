@@ -21,6 +21,8 @@ objects:
       schedule: ${FLOORIST_SCHEDULE}
       podSpec:
         image: ${IMAGE}:${IMAGE_TAG}
+        command:
+        - /exporter
         env:
         - name: AWS_BUCKET
           value: ${BUCKET_NAME}
