@@ -9,7 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 )
 
 func TestIsRetryable(t *testing.T) {
@@ -202,6 +204,14 @@ func (m *mockS3) UploadParquet(ctx context.Context, target string, rows [][]any)
 	return nil
 }
 func (m *mockS3) UploadParquetTyped(ctx context.Context, target string, oids []uint32, rows [][]any) error {
+	m.uploads++
+	return nil
+}
+func (m *mockS3) UploadParquetTypedWithNames(ctx context.Context, target string, fields []FieldDesc, rows [][]any) error {
+	m.uploads++
+	return nil
+}
+func (m *mockS3) UploadParquetStreamTyped(ctx context.Context, target string, oids []uint32, rows [][]any) error {
 	m.uploads++
 	return nil
 }
@@ -639,6 +649,9 @@ func (m *mockS3API) PutObject(ctx context.Context, input *s3.PutObjectInput, opt
 	}
 	return &s3.PutObjectOutput{}, m.putErr
 }
+func (m *mockS3API) DeleteObjects(ctx context.Context, input *s3.DeleteObjectsInput, opts ...func(*s3.Options)) (*s3.DeleteObjectsOutput, error) { //nolint:lll
+	return &s3.DeleteObjectsOutput{}, nil
+}
 
 func TestS3VerifyFallbackSuccess(t *testing.T) {
 	c := &S3Client{bucket: "test", client: &mockS3API{headErr: fmt.Errorf("AccessDenied"), listErr: nil}}
@@ -964,14 +977,7 @@ func TestS3UploadParquetEmptyRows(t *testing.T) {
 }
 
 func TestDBCloseWithMockPool(t *testing.T) {
-	cfg := &Config{
-		BucketName: "test", BucketRegion: "us-east-1", BucketAccessKey: "k",
-		BucketSecretKey: "s", BucketEndpoint: "http://127.0.0.1:4566",
-	}
-	c, err := NewS3Client(context.Background(), cfg)
-	if err != nil {
-		t.Fatalf("NewS3Client %v", err)
-	}
+	c := &S3Client{bucket: "test", rawBucket: "test", client: &mockS3API{}}
 	if c.Bucket() != "test" {
 		t.Error("bucket")
 	}
@@ -1025,6 +1031,9 @@ func (m *mockS3APIWithCapture) PutObject(ctx context.Context, input *s3.PutObjec
 	}
 	return &s3.PutObjectOutput{}, nil
 }
+func (m *mockS3APIWithCapture) DeleteObjects(ctx context.Context, input *s3.DeleteObjectsInput, opts ...func(*s3.Options)) (*s3.DeleteObjectsOutput, error) { //nolint:lll
+	return &s3.DeleteObjectsOutput{}, nil
+}
 
 func TestUploadParquetStreamWithError(t *testing.T) {
 	c := &S3Client{bucket: "test", client: &mockS3API{putErr: fmt.Errorf("S3 error")}}
@@ -1052,4 +1061,295 @@ func TestRunWithClientsError(t *testing.T) { //nolint:goconst
 	if m.markers != 1 {
 		t.Errorf("markers %d want 1", m.markers)
 	}
+}
+
+// Contract tests for review findings
+
+func TestBucketWithEmbeddedPrefix(t *testing.T) {
+	// High — Bucket values containing a prefix fail
+	cfg := &Config{BucketName: "mybucket/my-prefix", BucketRegion: "us-east-1", BucketAccessKey: "k", BucketSecretKey: "s"}
+	c, err := NewS3Client(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("NewS3Client %v", err)
+	}
+	if c.bucket != "mybucket" {
+		t.Errorf("physical bucket %q want mybucket", c.bucket)
+	}
+	if c.bucketPrefix != "my-prefix" {
+		t.Errorf("bucket prefix %q want my-prefix", c.bucketPrefix)
+	}
+	if c.Bucket() != "mybucket/my-prefix" {
+		t.Errorf("Bucket() should return raw %q", c.Bucket())
+	}
+	// physicalKey should prepend prefix
+	if got := c.physicalKey("path/year_created=2026"); got != "my-prefix/path/year_created=2026" {
+		t.Errorf("physicalKey %q", got)
+	}
+	// target parsing should include prefix in key
+	target := "s3://mybucket/my-prefix/insights/prefix/year_created=2026/month_created=12/day_created=5"
+	key := c.keyFromTarget(target)
+	if key != "my-prefix/insights/prefix/year_created=2026/month_created=12/day_created=5" {
+		t.Errorf("keyFromTarget %q", key)
+	}
+}
+
+func TestBucketSplitHelper(t *testing.T) {
+	cases := []struct{ raw, bucket, prefix string }{
+		{"mybucket", "mybucket", ""},
+		{"mybucket/prefix", "mybucket", "prefix"},
+		{"mybucket/a/b/c", "mybucket", "a/b/c"},
+		{"mybucket/", "mybucket", ""},
+	}
+	for _, c := range cases {
+		b, p := splitBucket(c.raw)
+		if b != c.bucket || p != c.prefix {
+			t.Errorf("splitBucket(%q)=%q,%q want %q,%q", c.raw, b, p, c.bucket, c.prefix)
+		}
+	}
+}
+
+func TestCleanupDeletesObjects(t *testing.T) {
+	// High — Retry cleanup is a no-op -> should list and delete
+	mock := &mockS3APIWithDeleteTracking{
+		objects: []string{ //nolint:lll
+			"my-prefix/prefix/year_created=2026/month_created=12/day_created=5/uuid1.parquet",
+			"my-prefix/prefix/year_created=2026/month_created=12/day_created=5/uuid2.parquet"},
+	}
+	c := &S3Client{bucket: "mybucket", bucketPrefix: "my-prefix", rawBucket: "mybucket/my-prefix", client: mock}
+	if err := c.Cleanup(context.Background(), "s3://mybucket/my-prefix/prefix/year_created=2026/month_created=12/day_created=5"); err != nil {
+		t.Fatalf("Cleanup %v", err)
+	}
+	if len(mock.deleted) != 2 {
+		t.Errorf("deleted %d want 2, got %v", len(mock.deleted), mock.deleted)
+	}
+}
+
+type mockS3APIWithDeleteTracking struct {
+	objects []string
+	deleted []string
+	headErr error
+	listErr error
+}
+
+func (m *mockS3APIWithDeleteTracking) HeadBucket(ctx context.Context, input *s3.HeadBucketInput, opts ...func(*s3.Options)) (*s3.HeadBucketOutput, error) { //nolint:lll
+	return nil, m.headErr
+}
+func (m *mockS3APIWithDeleteTracking) ListObjectsV2(ctx context.Context, input *s3.ListObjectsV2Input, opts ...func(*s3.Options)) (*s3.ListObjectsV2Output, error) { //nolint:lll
+	if m.listErr != nil {
+		return nil, m.listErr
+	}
+	contents := make([]types.Object, 0, len(m.objects))
+	for _, o := range m.objects {
+		contents = append(contents, types.Object{Key: aws.String(o)})
+	}
+	return &s3.ListObjectsV2Output{Contents: contents, IsTruncated: aws.Bool(false)}, nil
+}
+func (m *mockS3APIWithDeleteTracking) PutObject(ctx context.Context, input *s3.PutObjectInput, opts ...func(*s3.Options)) (*s3.PutObjectOutput, error) { //nolint:lll
+	if input.Body != nil {
+		io.Copy(io.Discard, input.Body)
+	}
+	return &s3.PutObjectOutput{}, nil
+}
+func (m *mockS3APIWithDeleteTracking) DeleteObjects(ctx context.Context, input *s3.DeleteObjectsInput, opts ...func(*s3.Options)) (*s3.DeleteObjectsOutput, error) { //nolint:lll
+	for _, o := range input.Delete.Objects {
+		m.deleted = append(m.deleted, *o.Key)
+	}
+	return &s3.DeleteObjectsOutput{}, nil
+}
+
+func TestParquetSchemaPreservesFieldNames(t *testing.T) {
+	// Critical — Generated Parquet contains no usable columns (s3.go:186 _ = schema)
+	captured := &bytes.Buffer{}
+	mock := &mockS3APIWithCapture{buf: captured}
+	c := &S3Client{bucket: "test", rawBucket: "test", client: mock}
+	fields := []FieldDesc{{Name: "id", DataTypeOID: 23}, {Name: "org_id", DataTypeOID: 25}, {Name: "display_name", DataTypeOID: 25}}
+	rows := [][]any{{int32(1), "org1", "host1"}, {int32(2), "org2", "host2"}}
+	if err := c.UploadParquetTypedWithNames(context.Background(), "s3://test/prefix", fields, rows); err != nil {
+		t.Fatalf("UploadParquetTypedWithNames %v", err)
+	}
+	if captured.Len() == 0 {
+		t.Fatal("parquet bytes empty")
+	}
+	b := captured.Bytes()
+	snippet := b
+	if len(snippet) > 500 {
+		snippet = snippet[:500]
+	}
+	if !bytes.Contains(b, []byte("id")) || !bytes.Contains(b, []byte("org_id")) || !bytes.Contains(b, []byte("display_name")) {
+		t.Errorf("parquet should contain field names id, org_id, display_name, got %q", string(snippet))
+	}
+	if !bytes.Contains(b, []byte("PAR1")) {
+		t.Error("parquet magic PAR1 missing")
+	}
+	// Verify schema is not the old colN placeholder
+	if bytes.Contains(b, []byte("col0")) {
+		t.Error("parquet should not contain col0 placeholder when real field names provided")
+	}
+}
+
+func TestParquetSchemaRequiresDefinition(t *testing.T) {
+	// Ensure schema is actually installed: if we used no schema, parquet would infer via reflection and fail on map
+	sd := parquetSchemaFromFields([]FieldDesc{{Name: "my_col", DataTypeOID: 23}, {Name: "name", DataTypeOID: 25}})
+	if sd == nil {
+		t.Fatal("schema should not be nil")
+	}
+	if sd.RootColumn == nil {
+		t.Error("schema root nil")
+	}
+	_ = sd.String()
+}
+
+func TestClowderConfigLoad(t *testing.T) {
+	// High — Clowder deployments lose database configuration
+	t.Setenv("AWS_BUCKET", "mybucket")
+	t.Setenv("FLOORPLAN_FILE", "/tmp/fp.yaml")
+	t.Setenv("POSTGRES_SERVICE_HOST", "")
+	t.Setenv("POSTGRESQL_USER", "")
+	acgJSON := `{"database": {"hostname": "clowder-host", "name": "clowder-db", "username": "clowder-user", "password": "clowder-pass"}}` //nolint:lll
+	t.Setenv("ACG_CONFIG", acgJSON)
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig %v", err)
+	}
+	if cfg.DatabaseHost != "clowder-host" || cfg.DatabaseName != "clowder-db" || //nolint:lll
+		cfg.DatabaseUser != "clowder-user" || cfg.DatabasePass != "clowder-pass" {
+		t.Errorf("clowder config not loaded: %v", cfg)
+	}
+}
+
+func TestDBFieldDescriptionsPreserved(t *testing.T) {
+	// db.go:52 always returned nil -> schema-less files even with correct s3 code
+	db := &mockDB{rows: [][]any{{"a", 1}}}
+	rows, _ := db.Query(context.Background(), "SELECT id, org_id FROM t")
+	fds := rows.FieldDescriptions()
+	if len(fds) != 1 {
+		t.Errorf("FieldDescriptions should be preserved via mock, got %d", len(fds))
+	}
+	// Now test real pgxRows path via s3 typed upload: ensure field names flow through streamQueryToS3
+	m := &mockS3{bucket: "test"}
+	// Use mockRows with real field names
+	mockRowsWithNames := &mockRowsWithNames{
+		rows:   [][]any{{int32(1), "org1"}},
+		fields: []FieldDesc{{Name: "id", DataTypeOID: 23}, {Name: "org_id", DataTypeOID: 25}},
+		idx:    -1,
+	}
+	db2 := &mockDBWithCustomRows{rows: mockRowsWithNames}
+	if err := streamQueryToS3(context.Background(), m, db2, "SELECT id, org_id", "s3://test/prefix", "prefix", 1000); err != nil {
+		t.Fatalf("streamQueryToS3 %v", err)
+	}
+	if m.uploads != 1 {
+		t.Errorf("uploads %d want 1", m.uploads)
+	}
+}
+
+type mockRowsWithNames struct {
+	rows   [][]any
+	fields []FieldDesc
+	idx    int
+}
+
+func (m *mockRowsWithNames) Next() bool                     { m.idx++; return m.idx < len(m.rows) }
+func (m *mockRowsWithNames) Values() ([]any, error)         { return m.rows[m.idx], nil }
+func (m *mockRowsWithNames) FieldDescriptions() []FieldDesc { return m.fields }
+func (m *mockRowsWithNames) Close()                         {}
+func (m *mockRowsWithNames) Err() error                     { return nil }
+
+type mockDBWithCustomRows struct{ rows Rows }
+
+func (m *mockDBWithCustomRows) Ping(ctx context.Context) error { return nil }
+func (m *mockDBWithCustomRows) Close(ctx context.Context)      {}
+func (m *mockDBWithCustomRows) Query(ctx context.Context, sql string) (Rows, error) {
+	return m.rows, nil
+}
+
+func TestPutEmptyMarkerWithBucketPrefix(t *testing.T) {
+	mock := &mockS3APIWithDeleteTracking{}
+	c := &S3Client{bucket: "mybucket", bucketPrefix: "metrics", rawBucket: "mybucket/metrics", client: mock}
+	// PutEmptyMarker should use physical bucket and prefix+path key
+	// We verify via capturing PutObject key
+	capture := &mockS3APICaptureKey{}
+	c2 := &S3Client{bucket: "mybucket", bucketPrefix: "metrics", rawBucket: "mybucket/metrics", client: capture}
+	if err := c2.PutEmptyMarker(context.Background(), "insights/prefix/year_created=2026/month_created=12/day_created=5"); err != nil {
+		t.Fatal(err)
+	}
+	if capture.lastKey != "metrics/insights/prefix/year_created=2026/month_created=12/day_created=5/" {
+		t.Errorf("PutEmptyMarker key %q want metrics/...", capture.lastKey)
+	}
+	_ = c
+	_ = mock
+}
+
+type mockS3APICaptureKey struct {
+	lastKey string
+}
+
+func (m *mockS3APICaptureKey) HeadBucket(ctx context.Context, input *s3.HeadBucketInput, opts ...func(*s3.Options)) (*s3.HeadBucketOutput, error) { //nolint:lll
+	return &s3.HeadBucketOutput{}, nil
+}
+func (m *mockS3APICaptureKey) ListObjectsV2(ctx context.Context, input *s3.ListObjectsV2Input, opts ...func(*s3.Options)) (*s3.ListObjectsV2Output, error) { //nolint:lll
+	return &s3.ListObjectsV2Output{}, nil
+}
+func (m *mockS3APICaptureKey) PutObject(ctx context.Context, input *s3.PutObjectInput, opts ...func(*s3.Options)) (*s3.PutObjectOutput, error) { //nolint:lll
+	if input.Key != nil {
+		m.lastKey = *input.Key
+	}
+	if input.Body != nil {
+		io.Copy(io.Discard, input.Body)
+	}
+	return &s3.PutObjectOutput{}, nil
+}
+func (m *mockS3APICaptureKey) DeleteObjects(ctx context.Context, input *s3.DeleteObjectsInput, opts ...func(*s3.Options)) (*s3.DeleteObjectsOutput, error) { //nolint:lll
+	return &s3.DeleteObjectsOutput{}, nil
+}
+
+func TestRetryCleanupFailsIfCleanupFails(t *testing.T) {
+	orig := retrySleep
+	retrySleep = func(time.Duration) {}
+	defer func() { retrySleep = orig }()
+	mock := &mockS3FailCleanup{bucket: "test"}
+	db := &mockDBWithFail{failCount: 1, failErr: &testError{"SerializationFailure"}, rows: [][]any{{"a"}}}
+	// dumpEntry does Cleanup on retry and should fail if cleanup fails
+	// We test dumpEntry directly with a DB that fails once, then succeeds, but S3 cleanup fails
+	entries := []FloorplanEntry{{Prefix: "p", Query: "SELECT 1"}}
+	// Need to simulate dumpEntry retry: first attempt fails with retryable, then cleanup fails -> should return error
+	// For this we call dumpEntry with our mocks where cleanup fails
+	err := dumpEntry(context.Background(), mock, db, entries[0], 1000, 1)
+	if err == nil {
+		t.Error("dumpEntry should fail when cleanup fails")
+	}
+	if !contains(err.Error(), "cleanup") {
+		t.Errorf("error should mention cleanup, got %v", err)
+	}
+}
+
+type mockS3FailCleanup struct {
+	bucket  string
+	uploads int
+	markers int
+}
+
+func (m *mockS3FailCleanup) Bucket() string                   { return m.bucket }
+func (m *mockS3FailCleanup) Verify(ctx context.Context) error { return nil }
+func (m *mockS3FailCleanup) Cleanup(ctx context.Context, target string) error {
+	return fmt.Errorf("cleanup fail")
+}
+func (m *mockS3FailCleanup) PutEmptyMarker(ctx context.Context, path string) error {
+	m.markers++
+	return nil
+}
+func (m *mockS3FailCleanup) UploadParquet(ctx context.Context, target string, rows [][]any) error {
+	m.uploads++
+	return nil
+}
+func (m *mockS3FailCleanup) UploadParquetTyped(ctx context.Context, target string, oids []uint32, rows [][]any) error {
+	m.uploads++
+	return nil
+}
+func (m *mockS3FailCleanup) UploadParquetTypedWithNames(ctx context.Context, target string, fields []FieldDesc, rows [][]any) error {
+	m.uploads++
+	return nil
+}
+func (m *mockS3FailCleanup) UploadParquetStreamTyped(ctx context.Context, target string, oids []uint32, rows [][]any) error {
+	m.uploads++
+	return nil
 }

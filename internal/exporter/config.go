@@ -1,6 +1,7 @@
 package exporter
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 )
@@ -33,12 +34,59 @@ func LoadConfig() (*Config, error) {
 		FloorplanFile:   os.Getenv("FLOORPLAN_FILE"),
 		LogLevel:        os.Getenv("LOGLEVEL"),
 	}
+	// Clowder: ACG_CONFIG contains database {hostname,name,username,password} and objectStore elsewhere.
+	// Load before falling back to env, so Clowder deployments get DB without POSTGRES_*.
+	if acg := os.Getenv("ACG_CONFIG"); acg != "" {
+		var acgCfg struct {
+			Database *struct {
+				Hostname string `json:"hostname"`
+				Name     string `json:"name"`
+				Username string `json:"username"`
+				Password string `json:"password"`
+			} `json:"database"`
+		}
+		if err := json.Unmarshal([]byte(acg), &acgCfg); err == nil && acgCfg.Database != nil {
+			if acgCfg.Database.Hostname != "" {
+				cfg.DatabaseHost = acgCfg.Database.Hostname
+			}
+			if acgCfg.Database.Name != "" {
+				cfg.DatabaseName = acgCfg.Database.Name
+			}
+			if acgCfg.Database.Username != "" {
+				cfg.DatabaseUser = acgCfg.Database.Username
+			}
+			if acgCfg.Database.Password != "" {
+				cfg.DatabasePass = acgCfg.Database.Password
+			}
+		}
+		// Also support app-common clowder config file via CLOWDER_ENABLED + ACG_CONFIG file path
+	}
+	if v := os.Getenv("CLOWDER_ENABLED"); v == "true" || v == "1" {
+		// If still missing, try loaded clowder file via ACG_CONFIG path (some envs mount file)
+		if cfg.DatabaseHost == "" {
+			if data, err := os.ReadFile(os.Getenv("ACG_CONFIG")); err == nil {
+				var acgCfg struct {
+					Database *struct {
+						Hostname string `json:"hostname"`
+						Name     string `json:"name"`
+						Username string `json:"username"`
+						Password string `json:"password"`
+					} `json:"database"`
+				}
+				if err := json.Unmarshal(data, &acgCfg); err == nil && acgCfg.Database != nil {
+					cfg.DatabaseHost = acgCfg.Database.Hostname
+					cfg.DatabaseName = acgCfg.Database.Name
+					cfg.DatabaseUser = acgCfg.Database.Username
+					cfg.DatabasePass = acgCfg.Database.Password
+				}
+			}
+		}
+	}
 	if cfg.BucketName == "" {
 		return nil, fmt.Errorf("AWS_BUCKET not set")
 	}
 	if cfg.FloorplanFile == "" {
 		return nil, fmt.Errorf("FLOORPLAN_FILE not set")
 	}
-	// Clowder support: if host empty but clowder env present, caller can inject via app-common
 	return cfg, nil
 }

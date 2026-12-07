@@ -20,9 +20,8 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"slices"
-	"strings"
 
+	"gopkg.in/yaml.v2"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -91,13 +90,14 @@ func availableSlots(step int) []string {
 	var slots []string
 	for h := range 24 {
 		for m := 0; m < 60; m += step {
-			slot := fmt.Sprintf("%d %d", m, h) // min hr (operator does min hr after product+swap)
+			slot := fmt.Sprintf("%d %d", m, h)
 			if !skipSchedules[slot] {
 				slots = append(slots, slot)
 			}
 		}
 	}
-	slices.Sort(slots) // deterministic: operator implicit via range product ordering, sort for test determinism
+	// Preserve generation order (chronological: hour major, minute minor) — matches Python operator range product.
+	// Do not lexicographically sort "minute hour" strings, which would give 0 10 before 5 0.
 	return slots
 }
 
@@ -158,16 +158,21 @@ func (r *FloorPlanReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		}
 	}
 
-	// O3: ConfigMap {{name}}-floorplan
-	var sb strings.Builder
-	for _, q := range fp.Spec.Queries {
-		// minimal to_nice_yaml — keep prefix/query/chunksize
-		fmt.Fprintf(&sb, "- prefix: %s\n  query: %s\n", q.Prefix, q.Query)
-		if q.Chunksize != nil {
-			fmt.Fprintf(&sb, "  chunksize: %d\n", *q.Chunksize)
-		}
+	// O3: ConfigMap {{name}}-floorplan — use yaml.Marshal to correctly escape multiline SQL and YAML-sensitive text.
+	type cmEntry struct {
+		Prefix    string `yaml:"prefix"`
+		Query     string `yaml:"query"`
+		Chunksize *int32 `yaml:"chunksize,omitempty"`
 	}
-	yamlQueries := sb.String()
+	cmEntries := make([]cmEntry, 0, len(fp.Spec.Queries))
+	for _, q := range fp.Spec.Queries {
+		cmEntries = append(cmEntries, cmEntry{Prefix: q.Prefix, Query: q.Query, Chunksize: q.Chunksize})
+	}
+	yamlBytes, err2 := yaml.Marshal(cmEntries)
+	if err2 != nil {
+		return ctrl.Result{}, err2
+	}
+	yamlQueries := string(yamlBytes)
 	cm := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: fp.Name + "-floorplan", Namespace: fp.Namespace},
 	}
@@ -220,6 +225,7 @@ func (r *FloorPlanReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		cron.Spec.JobTemplate.Spec.Template.Spec.Containers = []corev1.Container{{
 			Name:            "floorist-" + fp.Name + "-exporter",
 			Image:           flooristImage(),
+			Command:         []string{"/exporter"},
 			ImagePullPolicy: corev1.PullIfNotPresent,
 			Env: []corev1.EnvVar{
 				{Name: "AWS_BUCKET", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: fp.Spec.ObjectStore.SecretName}, Key: "bucket"}}},
