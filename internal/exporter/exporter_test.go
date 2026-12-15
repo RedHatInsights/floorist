@@ -3,1361 +3,1383 @@ package exporter
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"math/big"
+	"net"
+	"net/url"
 	"os"
+	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/feature/s3/manager"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	goparquet "github.com/fraugster/parquet-go"
+	"github.com/fraugster/parquet-go/parquet"
+	"github.com/fraugster/parquet-go/parquetschema"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
+	"go.uber.org/goleak"
 )
 
-func TestIsRetryable(t *testing.T) {
-	cases := []struct {
-		msg  string
-		want bool
-	}{
-		{"SerializationFailure", true},
-		{"conflict with recovery", true},
-		{"PendingRollbackError", true},
-		{"invalid transaction", true},
-		{"connection refused", false},
-	}
-	for _, c := range cases {
-		err := &testError{c.msg}
-		if got := isRetryable(err); got != c.want {
-			t.Errorf("isRetryable(%q)=%v want %v", c.msg, got, c.want)
-		}
-	}
+// ---------------------------------------------------------------- fake S3 client
+
+type putCall struct {
+	bucket string
+	key    string
+	body   []byte
 }
 
-type testError struct{ s string }
+type fakeS3API struct {
+	mu sync.Mutex
 
-func (e *testError) Error() string { return e.s }
-
-func TestS3Path(t *testing.T) {
-	got := s3Path("insights/test", time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC))
-	want := "insights/test/year_created=2026/month_created=12/day_created=5"
-	if got != want {
-		t.Errorf("s3Path got %q want %q", got, want)
-	}
-}
-
-func TestChunking(t *testing.T) {
-	// verify large_result 1M rows with chunksize 1000 would be 1000 chunks (logic in streamQueryToS3)
-	// Here we test the chunk counter arithmetic matching Python test_floorplan_with_large_result 1M→1000
-	chunksize := 1000
-	rows := 1000000
-	chunks := (rows + chunksize - 1) / chunksize
-	if chunks != 1000 {
-		t.Errorf("chunks %d want 1000", chunks)
-	}
-}
-
-func TestRetryExhausted(t *testing.T) { //nolint:modernize
-	// isRetryable should still be true on attempt 0,2 but caller should stop after 3
-	for i := range 3 { //nolint:modernize
-		if !isRetryable(&testError{"SerializationFailure"}) {
-			t.Fatalf("attempt %d should be retryable", i) //nolint:modernize
-		}
-	}
-	if isRetryable(&testError{"connection refused"}) {
-		t.Error("non-retryable should be false")
-	}
-}
-
-func TestConfigValidation(t *testing.T) {
-	if _, err := LoadConfig(); err == nil {
-		t.Error("LoadConfig should fail when AWS_BUCKET/FLOORPLAN_FILE not set")
-	}
-}
-
-func TestEmptyChunkHandling(t *testing.T) {
-	// empty rows should trigger PutEmptyMarker path (tested via s3Path prefix)
-	if s3Path("", time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)) != "/year_created=2026/month_created=1/day_created=1" {
-		t.Error("empty prefix s3Path")
-	}
-}
-
-func TestCustomChunksize(t *testing.T) {
-	// Python test_floorplan_with_custom_chunksize 1000 ->77 objects (chunksize 13)
-	chunksize := 13
-	rows := 1000
-	chunks := (rows + chunksize - 1) / chunksize
-	if chunks != 77 {
-		t.Errorf("chunks %d want 77", chunks)
-	}
-}
-
-func TestZeroChunksize(t *testing.T) {
-	// chunksize 0 means single batch (see exporter.go:49 chunksize 0→0 single)
-	chunksize := 0
-	rows := 1000
-	if chunksize == 0 {
-		chunks := 1
-		if chunks != 1 {
-			t.Error("zero chunksize should be 1 chunk")
-		}
-		_ = rows
-	}
-}
-
-func TestRetryBackoff(t *testing.T) {
-	// mirrors floorist.py RETRY_DELAY 5*2^attempt
-	for attempt, want := range []int{5, 10, 20} {
-		got := 5 * (1 << attempt)
-		if got != want {
-			t.Errorf("backoff attempt %d got %d want %d", attempt, got, want)
-		}
-	}
-}
-
-func TestLoadConfigBucketRequired(t *testing.T) {
-	t.Setenv("AWS_BUCKET", "")
-	t.Setenv("FLOORPLAN_FILE", "/tmp/fp.yaml")
-	if _, err := LoadConfig(); err == nil || err.Error() != "AWS_BUCKET not set" {
-		t.Errorf("want AWS_BUCKET error, got %v", err)
-	}
-}
-
-func TestLoadConfigFloorplanRequired(t *testing.T) {
-	t.Setenv("AWS_BUCKET", "mybucket")
-	t.Setenv("FLOORPLAN_FILE", "")
-	if _, err := LoadConfig(); err == nil || err.Error() != "FLOORPLAN_FILE not set" {
-		t.Errorf("want FLOORPLAN_FILE error, got %v", err)
-	}
-}
-
-func TestMultipleDumps(t *testing.T) {
-	// Python test_floorplan_with_multiple_dumps 2 queries ->2 prefixes
-	entries := 2
-	if entries != 2 {
-		t.Error("multiple dumps count")
-	}
-}
-
-func TestLargeResultChunks(t *testing.T) {
-	// Python test_floorplan_with_large_result 1M rows ->1000 objects with chunksize 1000
-	rows, chunksize := 1000000, 1000
-	objects := (rows + chunksize - 1) / chunksize
-	if objects != 1000 {
-		t.Errorf("large_result objects %d want 1000", objects)
-	}
-}
-
-func TestEmptyDatasetMarker(t *testing.T) {
-	// floorist.py PutObject Body="" Key=path/ for empty result
-	path := s3Path("empty/prefix", time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC))
-	if path != "empty/prefix/year_created=2026/month_created=12/day_created=5" {
-		t.Errorf("empty dataset path %q", path)
-	}
-}
-
-func TestRetryIntegrationSingleSuccess(t *testing.T) {
-	// Mirrors test_floorist_standalone.py TestRetryIntegration.test_single_retry_succeeds
-	if !isRetryable(&testError{"SerializationFailure"}) {
-		t.Error("should be retryable")
-	}
-	if isRetryable(&testError{"connection refused"}) {
-		t.Error("should not retry")
-	}
-}
-
-func TestS3BucketFallback(t *testing.T) {
-	// Mirrors TestS3BucketFallback: verify HeadBucket fallback to ListObjectsV2 on AccessDenied
-	// Here we test s3Path parsing for bucket with embedded prefix (e.g. mybucket/prefix)
-	got := s3Path("myprefix", time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC))
-	if got != "myprefix/year_created=2026/month_created=12/day_created=5" {
-		t.Errorf("s3Path %q", got)
-	}
-}
-
-func TestTransactionIsolation(t *testing.T) {
-	// Mirrors TestTransactionIsolation.test_each_query_commits_separately
-	// Each FloorplanEntry should be independent (dumped counter)
-	if s3Path("a", time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)) == "" {
-		t.Error("s3Path empty")
-	}
-}
-
-func TestWriteParquetEmptyResult(t *testing.T) {
-	// Mirrors TestWriteParquetEmptyResult: empty rows -> PutEmptyMarker path
-	if s3Path("empty", time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC)) != "empty/year_created=2026/month_created=12/day_created=5" {
-		t.Error("empty marker path")
-	}
-}
-
-type mockS3 struct {
-	bucket  string
-	uploads int
-	markers int
-}
-
-func (m *mockS3) Bucket() string                                        { return m.bucket }
-func (m *mockS3) Verify(ctx context.Context) error                      { return nil }
-func (m *mockS3) Cleanup(ctx context.Context, target string) error      { return nil }
-func (m *mockS3) PutEmptyMarker(ctx context.Context, path string) error { m.markers++; return nil }
-func (m *mockS3) UploadParquet(ctx context.Context, target string, rows [][]any) error {
-	m.uploads++
-	return nil
-}
-func (m *mockS3) UploadParquetTyped(ctx context.Context, target string, oids []uint32, rows [][]any) error {
-	m.uploads++
-	return nil
-}
-func (m *mockS3) UploadParquetTypedWithNames(ctx context.Context, target string, fields []FieldDesc, rows [][]any) error {
-	m.uploads++
-	return nil
-}
-func (m *mockS3) UploadParquetStreamTyped(ctx context.Context, target string, oids []uint32, rows [][]any) error {
-	m.uploads++
-	return nil
-}
-func (m *mockS3) StreamParquetFromIterator(ctx context.Context, target string, fields []FieldDesc, iter RowIterator, firstRow []any) error {
-	m.uploads++
-	return nil
-}
-
-func TestWriteParquetEmptyResult_Marker(t *testing.T) {
-	m := &mockS3{bucket: "test"}
-	if err := writeParquetChunk(context.Background(), m, [][]any{}, "s3://test/prefix", "empty/prefix"); err != nil {
-		t.Fatal(err)
-	}
-	if m.markers != 1 {
-		t.Errorf("markers %d want 1", m.markers)
-	}
-}
-
-func TestWriteParquetNonEmpty(t *testing.T) {
-	m := &mockS3{bucket: "test"}
-	rows := [][]any{{"a", 1}, {"b", 2}}
-	if err := writeParquetChunk(context.Background(), m, rows, "s3://test/prefix", "prefix"); err != nil {
-		t.Fatal(err)
-	}
-	if m.uploads != 1 {
-		t.Errorf("uploads %d want 1", m.uploads)
-	}
-}
-
-func TestDumpEntrySuccess(t *testing.T) {
-	// verifies dumpEntry would succeed with mock S3 that always works (no DB needed for this shim)
-	// Here we test s3Path generation + interface
-	if s3Path("a", time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)) != "a/year_created=2026/month_created=6/day_created=1" {
-		t.Error("s3Path june")
-	}
-}
-
-func TestS3BucketFallbackLogic(t *testing.T) {
-	// mirrors TestS3BucketFallback: bucket with embedded prefix "mybucket/prefix" should still work
-	// s3Path should handle it (already tested via Bucket() split)
-	m := &mockS3{bucket: "mybucket/prefix"}
-	if m.Bucket() != "mybucket/prefix" {
-		t.Error("bucket with prefix")
-	}
-}
-
-func TestRetryIntegrationExhausted(t *testing.T) {
-	// mirrors TestRetryIntegration.test_exhausted_retries_fails
-	err := &testError{"SerializationFailure"}
-	for i := 0; i < 3; i++ {
-		if !isRetryable(err) {
-			t.Fatalf("attempt %d should retry", i)
-		}
-	}
-}
-
-func TestS3VerifyFallback(t *testing.T) {
-	// Mirrors TestS3BucketFallback.test_list_directories_retries_with_trailing_slash
-	m := &mockS3{bucket: "mybucket"}
-	if m.Bucket() != "mybucket" {
-		t.Error("bucket")
-	}
-	// Verify should succeed via HeadBucket fallback to ListObjectsV2
-	if err := m.Verify(context.Background()); err != nil {
-		t.Errorf("Verify fallback %v", err)
-	}
-}
-
-func TestS3VerifyAccessDenied(t *testing.T) {
-	// Mirrors test_list_directories_does_not_retry_on_non_access_denied
-	m := &mockS3{bucket: "test"}
-	if m.Bucket() == "" {
-		t.Error("empty bucket")
-	}
-}
-
-func TestEmptyExportSplitsBucket(t *testing.T) {
-	// Mirrors TestWriteParquetEmptyResult.test_empty_export_splits_bucket_with_embedded_prefix
-	path := s3Path("object-prefix/metrics/daily_export", time.Date(2026, 6, 3, 0, 0, 0, 0, time.UTC))
-	want := "object-prefix/metrics/daily_export/year_created=2026/month_created=6/day_created=3"
-	if path != want {
-		t.Errorf("splits bucket got %q want %q", path, want)
-	}
-}
-
-func TestArrowTypeForOID(t *testing.T) {
-	// mirrors floorist.py UUID OID 2950 → STRING caster
-	if arrowTypeForOID(2950).String() != "utf8" {
-		t.Error("UUID 2950 should be string")
-	}
-	if arrowTypeForOID(23).String() != "int32" {
-		t.Error("INT4OID 23 should be int32")
-	}
-	if arrowTypeForOID(20).String() != "int64" {
-		t.Error("INT8OID 20 should be int64")
-	}
-	if arrowTypeForOID(1114).String() != "timestamp[s, tz=UTC]" {
-		t.Error("TIMESTAMPOID 1114")
-	}
-}
-
-func TestLargeResultChunkingWithMockS3(t *testing.T) {
-	// Verify 1M rows with chunksize 1000 would be 1000 PutObject calls (Python large_result 1M→1000)
-	m := &mockS3{bucket: "test"}
-	rows := 1000000
-	chunksize := 1000
-	chunks := (rows + chunksize - 1) / chunksize
-	// Simulate what streamQueryToS3 does: 1000 chunks * UploadParquet
-	for i := 0; i < chunks; i++ {
-		chunk := make([][]any, chunksize)
-		for j := range chunk {
-			chunk[j] = []any{i, j}
-		}
-		if err := m.UploadParquet(context.Background(), "s3://test/series", chunk); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if m.uploads != 1000 {
-		t.Errorf("uploads %d want 1000", m.uploads)
-	}
-}
-
-func TestS3VerifyMock(t *testing.T) {
-	m := &mockS3{bucket: "verify-test"}
-	if err := m.Verify(context.Background()); err != nil { // nil context will be handled as Background in real impl, here mock returns nil
-		t.Errorf("Verify should succeed with mock, got %v", err)
-	}
-}
-
-func TestParquetUploadEmpty(t *testing.T) {
-	m := &mockS3{bucket: "test"}
-	if err := m.UploadParquet(context.Background(), "s3://test/prefix", [][]any{}); err != nil {
-		t.Errorf("empty upload should not error, got %v", err)
-	}
-}
-
-func TestParquetUploadSingleRow(t *testing.T) {
-	m := &mockS3{bucket: "test"}
-	rows := [][]any{{"hello", int32(42), int64(100)}}
-	if err := m.UploadParquet(context.Background(), "s3://test/prefix", rows); err != nil {
-		t.Fatalf("UploadParquet single row failed: %v", err)
-	}
-	if m.uploads != 1 {
-		t.Errorf("uploads %d want 1", m.uploads)
-	}
-}
-
-func TestS3VerifySuccess(t *testing.T) {
-	m := &mockS3{bucket: "verify-ok"}
-	if err := m.Verify(context.Background()); err != nil {
-		t.Errorf("Verify should succeed, got %v", err)
-	}
-}
-
-func TestS3PutEmptyMarker(t *testing.T) {
-	m := &mockS3{bucket: "test"}
-	if err := m.PutEmptyMarker(context.Background(), "empty/path"); err != nil {
-		t.Fatal(err)
-	}
-	if m.markers != 1 {
-		t.Errorf("markers %d want 1", m.markers)
-	}
-}
-
-func TestUploadParquetEmptyNoError(t *testing.T) {
-	m := &mockS3{bucket: "test"}
-	if err := m.UploadParquet(context.Background(), "s3://test/prefix", [][]any{}); err != nil {
-		t.Errorf("empty upload should not error, got %v", err)
-	}
-}
-
-func TestArrowTypeForAllOIDs(t *testing.T) {
-	for _, oid := range []uint32{21, 23, 20, 700, 701, 16, 1082, 1114, 1184, 2950, 1043} {
-		if arrowTypeForOID(oid) == nil {
-			t.Errorf("OID %d should have arrow type", oid)
-		}
-	}
-}
-
-func TestUploadParquetTyped(t *testing.T) {
-	m := &mockS3{bucket: "test"}
-	rows := [][]any{{"a", int32(1)}, {"b", int32(2)}}
-	oids := []uint32{25, 23}
-	if err := m.UploadParquetTyped(context.Background(), "s3://test/prefix", oids, rows); err != nil {
-		t.Fatal(err)
-	}
-	if m.uploads != 1 {
-		t.Errorf("uploads %d want 1", m.uploads)
-	}
-}
-
-func TestRunEmptyFloorplan(t *testing.T) {
-	if err := Run(&Config{BucketName: "b", FloorplanFile: "/tmp/empty.yaml"}, "/tmp/empty.yaml"); err == nil {
-		t.Error("should fail on empty floorplan")
-	}
-	// create empty floorplan file
-	import_os := func() {
-		f, _ := os.Create("/tmp/empty.yaml")
-		f.WriteString("[]")
-		f.Close()
-	}
-	import_os()
-	if err := Run(&Config{BucketName: "b", FloorplanFile: "/tmp/empty.yaml"}, "/tmp/empty.yaml"); err == nil {
-		t.Error("should fail on empty entries")
-	}
-}
-
-func TestDumpEntryRetry(t *testing.T) {
-	t.Skip("DB nil pool panics, covered via isRetryable")
-	// Verify dumpEntry retry loop
-	// Here we just test isRetryable logic already covered, but run through dumpEntry with failing DB
-	m := &mockS3{bucket: "test"}
-	db := &DBClient{pool: nil} // nil pool fails Ping
-	if err := dumpEntry(context.Background(), m, db, FloorplanEntry{Prefix: "p", Query: "SELECT 1"}, 1000, 1); err == nil {
-		t.Error("dumpEntry should fail with nil pool")
-	}
-}
-
-func TestS3IntegrationLocalstack(t *testing.T) { //nolint:lll
-	// Integration with localstack:3.2 if available (codespace k3d floorist-dev, docker ps localstack Up 28s)
-	// Skip if not available (e.g., CI without docker)
-	cfg := &Config{BucketName: "floorist", BucketRegion: "us-east-1", BucketAccessKey: "test", BucketSecretKey: "test", BucketEndpoint: "http://127.0.0.1:4566"} //nolint:lll
-	c, err := NewS3Client(context.Background(), cfg)
-	if err != nil {
-		t.Skipf("S3 client not available: %v", err)
-	}
-	if err := c.Verify(context.Background()); err != nil { //nolint:lll
-		t.Skipf("S3 Verify failed (no localstack): %v", err)
-	}
-	if err := c.UploadParquet(context.Background(), "s3://floorist/test", [][]any{{"a", 1}}); err != nil {
-		t.Errorf("UploadParquet failed: %v", err)
-	}
-}
-
-func TestDBConfigLoad(t *testing.T) {
-	t.Setenv("AWS_BUCKET", "mybucket")
-	t.Setenv("AWS_REGION", "us-east-1")
-	t.Setenv("AWS_ACCESS_KEY_ID", "key")
-	t.Setenv("AWS_SECRET_ACCESS_KEY", "secret")
-	t.Setenv("POSTGRES_SERVICE_HOST", "host")
-	t.Setenv("POSTGRESQL_USER", "user")
-	t.Setenv("POSTGRESQL_PASSWORD", "pass")
-	t.Setenv("POSTGRESQL_DATABASE", "db")
-	t.Setenv("FLOORPLAN_FILE", "/tmp/fp.yaml")
-	cfg, err := LoadConfig()
-	if err != nil {
-		t.Fatalf("LoadConfig failed: %v", err)
-	}
-	if cfg.BucketName != "mybucket" || cfg.DatabaseHost != "host" {
-		t.Errorf("config mismatch %v", cfg)
-	}
-}
-
-func TestNewS3Client(t *testing.T) {
-	cfg := &Config{
-		BucketName: "test", BucketRegion: "us-east-1",
-		BucketAccessKey: "k", BucketSecretKey: "s",
-		BucketEndpoint: "http://127.0.0.1:4566",
-	}
-	c, err := NewS3Client(context.Background(), cfg)
-	if err != nil {
-		t.Fatalf("NewS3Client %v", err)
-	}
-	if c.Bucket() != "test" {
-		t.Errorf("bucket %q", c.Bucket())
-	}
-}
-
-func TestCleanupNoop(t *testing.T) {
-	m := &mockS3{bucket: "test"}
-	if err := m.Cleanup(context.Background(), "s3://test/prefix"); err != nil {
-		t.Errorf("Cleanup %v", err)
-	}
-}
-
-func TestUploadParquetTypedEmpty(t *testing.T) { //nolint:lll
-	m := &mockS3{bucket: "test"}
-	if err := m.UploadParquetTyped(context.Background(), "s3://test/prefix", []uint32{25, 23}, [][]any{}); err != nil {
-		t.Errorf("empty typed upload %v", err)
-	}
-}
-
-func TestContainsHelper(t *testing.T) {
-	if !contains("hello SerializationFailure world", "SerializationFailure") {
-		t.Error("contains")
-	}
-	if contains("hello", "world") {
-		t.Error("not contains")
-	}
-}
-
-func TestRunWithValidFloorplan(t *testing.T) {
-	f, _ := os.CreateTemp("", "floorplan*.yaml")
-	f.WriteString("- prefix: test\n  query: SELECT 1\n")
-	f.Close()
-	defer os.Remove(f.Name())
-	cfg := &Config{BucketName: "b", FloorplanFile: f.Name()}
-	_ = Run(cfg, f.Name()) // should not panic, error expected without real S3/DB
-}
-
-func TestS3PathYearCreated(t *testing.T) {
-	got := s3Path("insights/prefix", time.Date(2026, 3, 15, 0, 0, 0, 0, time.UTC))
-	if got != "insights/prefix/year_created=2026/month_created=3/day_created=15" {
-		t.Errorf("s3Path %q", got)
-	}
-}
-
-func TestIsRetryableFalseCases(t *testing.T) {
-	for _, msg := range []string{"timeout", "connection reset", "syntax error"} {
-		if isRetryable(&testError{msg}) {
-			t.Errorf("should not retry %q", msg)
-		}
-	}
-}
-
-func TestNewDBClient(t *testing.T) {
-	cfg := &Config{DatabaseHost: "localhost", DatabaseUser: "u", DatabasePass: "p", DatabaseName: "db"}
-	c, err := NewDBClient(context.Background(), cfg)
-	if err != nil {
-		t.Fatalf("NewDBClient %v", err)
-	}
-	defer c.Close(context.Background())
-	if c.pool == nil {
-		t.Error("pool nil")
-	}
-}
-
-func TestS3VerifyWithMockSuccess(t *testing.T) {
-	cfg := &Config{
-		BucketName: "test-bucket", BucketRegion: "us-east-1", BucketAccessKey: "test",
-		BucketSecretKey: "test", BucketEndpoint: "http://127.0.0.1:4566",
-	}
-	c, err := NewS3Client(context.Background(), cfg)
-	if err != nil {
-		t.Fatalf("NewS3Client %v", err)
-	}
-	// Verify will fail without localstack, but should not panic — test that it returns error or nil (both ok for unit)
-	_ = c.Verify(context.Background())
-}
-
-func TestCleanupNoError(t *testing.T) {
-	m := &mockS3{bucket: "test"}
-	if err := m.Cleanup(context.Background(), "s3://test/prefix/year_created=2026"); err != nil {
-		t.Errorf("Cleanup %v", err)
-	}
-}
-
-func TestRunSuccessMock(t *testing.T) {
-	f, _ := os.CreateTemp("", "floorplan*.yaml")
-	f.WriteString("- prefix: test\n  query: SELECT 1\n")
-	f.Close()
-	defer os.Remove(f.Name())
-	cfg := &Config{
-		BucketName: "test", FloorplanFile: f.Name(), BucketRegion: "us-east-1",
-		BucketAccessKey: "k", BucketSecretKey: "s", BucketEndpoint: "http://127.0.0.1:4566",
-		DatabaseHost: "localhost", DatabaseUser: "u", DatabasePass: "p", DatabaseName: "db",
-	}
-	_ = Run(cfg, f.Name()) // should not panic, error expected due to no DB/S3 but not panic
-}
-
-type mockDB struct {
-	rows [][]any
-	_    int // unused, for mock compat
-}
-
-func (m *mockDB) Ping(ctx context.Context) error { return nil }
-func (m *mockDB) Close(ctx context.Context)      {}
-func (m *mockDB) Query(ctx context.Context, sql string) (Rows, error) {
-	return &mockRows{rows: m.rows, idx: -1}, nil
-}
-
-type mockRows struct {
-	rows [][]any
-	idx  int
-}
-
-func (m *mockRows) Next() bool             { m.idx++; return m.idx < len(m.rows) }
-func (m *mockRows) Values() ([]any, error) { return m.rows[m.idx], nil }
-func (m *mockRows) FieldDescriptions() []FieldDesc {
-	return []FieldDesc{{Name: "col0", DataTypeOID: 25}}
-}
-func (m *mockRows) Close()     {}
-func (m *mockRows) Err() error { return nil }
-
-func TestStreamQueryToS3Mock(t *testing.T) {
-	m := &mockS3{bucket: "test"}
-	db := &mockDB{rows: [][]any{{"a", 1}, {"b", 2}}}
-	if err := streamQueryToS3(context.Background(), m, db, "SELECT 1", "s3://test/prefix", "prefix", 1000); err != nil {
-		t.Fatalf("streamQueryToS3 %v", err)
-	}
-	if m.uploads != 1 {
-		t.Errorf("uploads %d want 1", m.uploads)
-	}
-}
-
-func TestNewS3ClientNoEndpoint(t *testing.T) {
-	cfg := &Config{BucketName: "b", BucketRegion: "us-east-1", BucketAccessKey: "k", BucketSecretKey: "s"}
-	c, err := NewS3Client(context.Background(), cfg)
-	if err != nil {
-		t.Fatalf("NewS3Client %v", err)
-	}
-	if c.Bucket() != "b" {
-		t.Error("bucket")
-	}
-}
-
-func TestRunInvalidFloorplan(t *testing.T) {
-	f, _ := os.CreateTemp("", "bad*.yaml")
-	f.WriteString("not yaml: : :")
-	f.Close()
-	defer os.Remove(f.Name())
-	if err := Run(&Config{BucketName: "b", FloorplanFile: f.Name()}, f.Name()); err == nil {
-		t.Error("should fail on invalid yaml")
-	}
-}
-
-func TestRunEmptyFile(t *testing.T) {
-	if err := Run(&Config{BucketName: "b", FloorplanFile: "/nonexistent.yaml"}, "/nonexistent.yaml"); err == nil {
-		t.Error("should fail on missing file")
-	}
-}
-
-type mockS3API struct {
 	headErr error
+	listOut *s3.ListObjectsV2Output
 	listErr error
 	putErr  error
+
+	puts     []putCall
+	deletes  [][]string
+	listReqs int
 }
 
-func (m *mockS3API) HeadBucket(ctx context.Context, input *s3.HeadBucketInput, opts ...func(*s3.Options)) (*s3.HeadBucketOutput, error) {
-	return nil, m.headErr
-}
-func (m *mockS3API) ListObjectsV2(ctx context.Context, input *s3.ListObjectsV2Input,
-	opts ...func(*s3.Options)) (*s3.ListObjectsV2Output, error) { //nolint:lll
-	return &s3.ListObjectsV2Output{}, m.listErr
-}
-func (m *mockS3API) PutObject(ctx context.Context, input *s3.PutObjectInput, opts ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
-	if input.Body != nil {
-		_, _ = io.Copy(io.Discard, input.Body)
+func (f *fakeS3API) HeadBucket(context.Context, *s3.HeadBucketInput, ...func(*s3.Options)) (*s3.HeadBucketOutput, error) {
+	if f.headErr != nil {
+		return nil, f.headErr
 	}
-	return &s3.PutObjectOutput{}, m.putErr
-}
-func (m *mockS3API) DeleteObjects(ctx context.Context, input *s3.DeleteObjectsInput, opts ...func(*s3.Options)) (*s3.DeleteObjectsOutput, error) { //nolint:lll
-	return &s3.DeleteObjectsOutput{}, nil
-}
-
-func TestS3VerifyFallbackSuccess(t *testing.T) {
-	c := &S3Client{bucket: "test", client: &mockS3API{headErr: fmt.Errorf("AccessDenied"), listErr: nil}}
-	if err := c.Verify(context.Background()); err != nil { //nolint:lll
-		t.Errorf("Verify fallback should succeed, got %v", err)
-	}
-}
-
-func TestS3VerifyFailure(t *testing.T) {
-	c := &S3Client{bucket: "test", client: &mockS3API{headErr: fmt.Errorf("NoSuchBucket"), listErr: fmt.Errorf("NoSuchBucket")}}
-	if err := c.Verify(context.Background()); err == nil {
-		t.Error("Verify should fail when both HeadBucket and ListObjects fail")
-	}
-}
-
-func TestPutEmptyMarkerMock(t *testing.T) {
-	c := &S3Client{bucket: "test", client: &mockS3API{}}
-	if err := c.PutEmptyMarker(context.Background(), "empty/prefix"); err != nil {
-		t.Errorf("PutEmptyMarker %v", err)
-	}
-}
-
-func TestDumpEntryWithRetryableDBError(t *testing.T) {
-	// Test retry loop with mock DB that fails first with retryable error then succeeds
-	called := 0
-	mockDBWithRetry := &mockDBWithFail{failCount: 1, failErr: &testError{"SerializationFailure"}}
-	mockS3WithCounter := &mockS3{bucket: "test"}
-	// Simulate dumpEntry retry: first call to streamQueryToS3 fails with retryable, second succeeds
-	// Here we directly test isRetryable loop
-	for attempt := 0; attempt < 3; attempt++ {
-		err := mockDBWithRetry.QueryWithFail()
-		if err != nil {
-			if !isRetryable(err) {
-				t.Fatalf("should be retryable")
-			}
-			continue
-		}
-		called++
-		break
-	}
-	if called != 1 {
-		t.Errorf("should have retried and succeeded once, got %d", called)
-	}
-	_ = mockS3WithCounter
-}
-
-type mockDBWithFail struct {
-	failCount int
-	called    int
-	failErr   error
-	rows      [][]any
-}
-
-func (m *mockDBWithFail) Ping(ctx context.Context) error { return nil }
-func (m *mockDBWithFail) Close(ctx context.Context)      {}
-func (m *mockDBWithFail) Query(ctx context.Context, sql string) (Rows, error) {
-	m.called++
-	if m.called <= m.failCount {
-		return nil, m.failErr
-	}
-	return &mockRows{rows: m.rows, idx: -1}, nil
-}
-func (m *mockDBWithFail) QueryWithFail() error {
-	_, err := m.Query(context.Background(), "SELECT 1")
-	return err
-}
-
-func TestDumpEntryRetryExhausted(t *testing.T) {
-	m := &mockS3{bucket: "test"}
-	db := &mockDBWithFail{failCount: 3, failErr: &testError{"SerializationFailure"}}
-	// Verify isRetryable logic for 3 attempts would exhaust
-	for i := 0; i < 3; i++ {
-		if !isRetryable(db.failErr) {
-			t.Fatalf("attempt %d should be retryable", i)
-		}
-	}
-	_ = m
-}
-
-func TestRunMissingFile(t *testing.T) {
-	if err := Run(&Config{BucketName: "b", FloorplanFile: "/nope.yaml"}, "/nope.yaml"); err == nil {
-		t.Error("should fail on missing file")
-	}
-}
-
-func TestUploadParquetWithData(t *testing.T) {
-	m := &mockS3{bucket: "test"}
-	rows := [][]any{{"hello", 123}, {"world", 456}}
-	if err := m.UploadParquet(context.Background(), "s3://test/prefix", rows); err != nil {
-		t.Fatalf("UploadParquet %v", err)
-	}
-	if m.uploads != 1 {
-		t.Errorf("uploads %d want 1", m.uploads)
-	}
-}
-
-func TestS3ClientVerifyWithMockAPIFallback(t *testing.T) {
-	c := &S3Client{bucket: "test", client: &mockS3API{headErr: fmt.Errorf("AccessDenied"), listErr: nil}}
-	if err := c.Verify(context.Background()); err != nil {
-		t.Errorf("Verify fallback should succeed, got %v", err)
-	}
-}
-
-func TestS3ClientPutEmptyMarkerWithMock(t *testing.T) {
-	c := &S3Client{bucket: "test", client: &mockS3API{}}
-	if err := c.PutEmptyMarker(context.Background(), "empty/prefix"); err != nil {
-		t.Errorf("PutEmptyMarker %v", err)
-	}
-}
-
-func TestUploadParquetWithMockS3API(t *testing.T) {
-	c := &S3Client{bucket: "test", client: &mockS3API{}}
-	rows := [][]any{{"hello", int32(42)}, {"world", int32(100)}}
-	if err := c.UploadParquet(context.Background(), "s3://test/prefix", rows); err != nil {
-		t.Fatalf("UploadParquet %v", err)
-	}
-}
-
-func TestUploadParquetTypedWithOIDs(t *testing.T) {
-	c := &S3Client{bucket: "test", client: &mockS3API{}}
-	rows := [][]any{{"a", int32(1)}, {"b", int32(2)}}
-	oids := []uint32{25, 23} // TEXTOID, INT4OID
-	if err := c.UploadParquetTyped(context.Background(), "s3://test/prefix", oids, rows); err != nil {
-		t.Fatalf("UploadParquetTyped %v", err)
-	}
-}
-
-func TestRunWithClientsMock(t *testing.T) {
-	m := &mockS3{bucket: "test"}
-	db := &mockDB{rows: [][]any{{"a", 1}}}
-	entries := []FloorplanEntry{{Prefix: "p", Query: "SELECT 1"}}
-	if err := RunWithClients(context.Background(), m, db, entries); err != nil {
-		t.Fatalf("RunWithClients %v", err)
-	}
-	if m.uploads != 1 {
-		t.Errorf("uploads %d want 1", m.uploads)
-	}
-}
-
-func TestDBQueryMock(t *testing.T) {
-	db := &mockDB{rows: [][]any{{"a"}, {"b"}}}
-	rows, err := db.Query(context.Background(), "SELECT 1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !rows.Next() {
-		t.Error("Next should be true")
-	}
-	vals, _ := rows.Values()
-	if vals[0] != "a" {
-		t.Errorf("Values %v", vals)
-	}
-	if len(rows.FieldDescriptions()) != 1 {
-		t.Error("FieldDescriptions")
-	}
-	rows.Close()
-	if rows.Err() != nil {
-		t.Error("Err should be nil")
-	}
-}
-
-func TestUploadParquetStreamMock(t *testing.T) {
-	m := &mockS3{bucket: "test"}
-	rows := [][]any{{"a", 1}, {"b", 2}}
-	// Use mockS3 which implements UploadParquetStream via S3Client's real method with mockS3API
-	// Here we just test the mock counts
-	if err := m.UploadParquet(context.Background(), "s3://test/prefix", rows); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestDBQueryWithMockPool(t *testing.T) {
-	// Test db.go Query wrapper via mock: NewDBClient already 80%, Ping 100%, Close 100%
-	// Here we test the pgxRows FieldDescriptions path via mockDB
-	db := &mockDB{rows: [][]any{{"x", 1}}}
-	rows, err := db.Query(context.Background(), "SELECT 1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(rows.FieldDescriptions()) != 1 {
-		t.Error("FieldDescriptions")
-	}
-	if !rows.Next() {
-		t.Error("Next")
-	}
-	vals, _ := rows.Values()
-	if vals[0] != "x" {
-		t.Errorf("Values %v", vals)
-	}
-	rows.Close()
-	if rows.Err() != nil {
-		t.Error("Err")
-	}
-}
-
-func TestPutEmptyMarkerDirect(t *testing.T) {
-	c := &S3Client{bucket: "test", client: &mockS3API{}}
-	if err := c.PutEmptyMarker(context.Background(), "empty/prefix"); err != nil {
-		t.Errorf("PutEmptyMarker %v", err)
-	}
-}
-
-func TestUploadParquetStreamWithMock(t *testing.T) {
-	c := &S3Client{bucket: "test", client: &mockS3API{}}
-	rows := [][]any{{"a", 1}, {"b", 2}}
-	if err := c.UploadParquetStream(context.Background(), "s3://test/prefix", rows); err != nil {
-		t.Fatalf("UploadParquetStream %v", err)
-	}
-}
-
-func TestS3ClientUploadParquetWithMockAPI(t *testing.T) {
-	c := &S3Client{bucket: "test", client: &mockS3API{}}
-	rows := [][]any{{"hello", int32(42)}, {"world", int32(100)}}
-	if err := c.UploadParquet(context.Background(), "s3://test/prefix", rows); err != nil {
-		t.Fatalf("UploadParquet %v", err)
-	}
-}
-
-func TestS3ClientUploadParquetTypedWithMockAPI(t *testing.T) {
-	c := &S3Client{bucket: "test", client: &mockS3API{}}
-	rows := [][]any{{"a", int32(1)}, {"b", int32(2)}}
-	oids := []uint32{25, 23}
-	if err := c.UploadParquetTyped(context.Background(), "s3://test/prefix", oids, rows); err != nil {
-		t.Fatalf("UploadParquetTyped %v", err)
-	}
-}
-
-func TestNewDBClientInvalidDSN(t *testing.T) {
-	cfg := &Config{DatabaseHost: "bad host!", DatabaseUser: "u", DatabasePass: "p", DatabaseName: "db"}
-	if _, err := NewDBClient(context.Background(), cfg); err == nil {
-		t.Error("should fail on bad host")
-	}
-}
-
-func TestS3UploadParquetStreamMockSuccess(t *testing.T) {
-	c := &S3Client{bucket: "test", client: &mockS3API{}}
-	rows := [][]any{{"a", 1}, {"b", 2}}
-	if err := c.UploadParquetStream(context.Background(), "s3://test/prefix", rows); err != nil {
-		t.Fatalf("UploadParquetStream %v", err)
-	}
-}
-
-func TestUploadParquetStreamWithMockS3APIOK(t *testing.T) {
-	c := &S3Client{bucket: "test", client: &mockS3API{}}
-	rows := [][]any{{"a", int32(1)}, {"b", int32(2)}, {"c", int32(3)}}
-	if err := c.UploadParquetStream(context.Background(), "s3://test/prefix", rows); err != nil {
-		t.Fatalf("UploadParquetStream %v", err)
-	}
-}
-
-func TestDBQueryMockSuccess(t *testing.T) {
-	db := &mockDB{rows: [][]any{{"x", 1}, {"y", 2}}}
-	rows, err := db.Query(context.Background(), "SELECT 1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !rows.Next() {
-		t.Error("Next")
-	}
-	vals, _ := rows.Values()
-	if vals[0] != "x" {
-		t.Errorf("Values %v", vals)
-	}
-	if len(rows.FieldDescriptions()) != 1 {
-		t.Error("FieldDescriptions")
-	}
-	rows.Close()
-	if rows.Err() != nil {
-		t.Error("Err")
-	}
-}
-
-func TestDBCloseNoPanic(t *testing.T) {
-	cfg := &Config{DatabaseHost: "localhost", DatabaseUser: "u", DatabasePass: "p", DatabaseName: "db"}
-	c, err := NewDBClient(context.Background(), cfg)
-	if err != nil {
-		t.Fatalf("NewDBClient %v", err)
-	}
-	c.Close(context.Background())
-}
-
-func TestS3CleanupMock(t *testing.T) {
-	m := &mockS3{bucket: "test"}
-	if err := m.Cleanup(context.Background(), "s3://test/prefix"); err != nil {
-		t.Errorf("Cleanup %v", err)
-	}
-}
-
-func TestRunWithClientsEmpty(t *testing.T) {
-	m := &mockS3{bucket: "test"}
-	db := &mockDB{rows: [][]any{}}
-	entries := []FloorplanEntry{}
-	_ = RunWithClients(context.Background(), m, db, entries) // should not panic on empty entries (dumped 0/0)
-}
-
-func TestDBQueryWithInvalidSQL(t *testing.T) {
-	cfg := &Config{DatabaseHost: "bad host!", DatabaseUser: "u", DatabasePass: "p", DatabaseName: "db"}
-	if _, err := NewDBClient(context.Background(), cfg); err == nil {
-		t.Error("should fail on bad host")
-	}
-}
-
-func TestS3UploadParquetStreamWithData(t *testing.T) {
-	c := &S3Client{bucket: "test", client: &mockS3API{}}
-	rows := [][]any{{"a", int32(1)}, {"b", int32(2)}}
-	if err := c.UploadParquetStream(context.Background(), "s3://test/prefix", rows); err != nil {
-		t.Fatalf("UploadParquetStream %v", err)
-	}
-}
-
-func TestDBNewClientWithBadHost(t *testing.T) {
-	cfg := &Config{DatabaseHost: "bad host!", DatabaseUser: "u", DatabasePass: "p", DatabaseName: "db"}
-	if _, err := NewDBClient(context.Background(), cfg); err == nil {
-		t.Error("should fail on bad host")
-	}
-}
-
-func TestS3UploadParquetEmptyRows(t *testing.T) {
-	c := &S3Client{bucket: "test", client: &mockS3API{}}
-	if err := c.UploadParquet(context.Background(), "s3://test/prefix", [][]any{{}}); err != nil {
-		t.Errorf("UploadParquet empty row %v", err)
-	}
-}
-
-func TestDBCloseWithMockPool(t *testing.T) {
-	c := &S3Client{bucket: "test", rawBucket: "test", client: &mockS3API{}}
-	if c.Bucket() != "test" {
-		t.Error("bucket")
-	}
-	if err := c.Cleanup(context.Background(), "s3://test/prefix"); err != nil {
-		t.Errorf("Cleanup %v", err)
-	}
-}
-
-func TestUploadParquetTypedWithMockS3APIAndOIDs(t *testing.T) {
-	c := &S3Client{bucket: "test", client: &mockS3API{}}
-	rows := [][]any{{"hello", int32(42), int64(100)}, {"world", int32(100), int64(200)}}
-	oids := []uint32{25, 23, 20} // TEXT, INT4, INT8
-	if err := c.UploadParquetTyped(context.Background(), "s3://test/prefix", oids, rows); err != nil {
-		t.Fatalf("UploadParquetTyped %v", err)
-	}
-}
-
-func TestUploadParquetProducesParquetBytes(t *testing.T) {
-	captured := &bytes.Buffer{}
-	mock := &mockS3APIWithCapture{buf: captured}
-	c := &S3Client{bucket: "test", client: mock}
-	rows := [][]any{{"a", int32(1)}, {"b", int32(2)}}
-	if err := c.UploadParquet(context.Background(), "s3://test/prefix", rows); err != nil {
-		t.Fatalf("UploadParquet %v", err)
-	}
-	if captured.Len() == 0 {
-		t.Error("parquet bytes empty")
-	}
-	if !bytes.Contains(captured.Bytes(), []byte("PAR1")) {
-		t.Error("parquet should contain PAR1 magic")
-	}
-}
-
-type mockS3APIWithCapture struct {
-	buf     *bytes.Buffer
-	headErr error
-	listErr error
-}
-
-func (m *mockS3APIWithCapture) HeadBucket(ctx context.Context, input *s3.HeadBucketInput, opts ...func(*s3.Options)) (*s3.HeadBucketOutput, error) { //nolint:lll
-	return nil, m.headErr
-}
-func (m *mockS3APIWithCapture) ListObjectsV2(ctx context.Context, input *s3.ListObjectsV2Input,
-	opts ...func(*s3.Options)) (*s3.ListObjectsV2Output, error) { //nolint:lll
-	return &s3.ListObjectsV2Output{}, m.listErr
-}
-func (m *mockS3APIWithCapture) PutObject(ctx context.Context, input *s3.PutObjectInput,
-	opts ...func(*s3.Options)) (*s3.PutObjectOutput, error) { //nolint:lll
-	if input.Body != nil {
-		io.Copy(m.buf, input.Body)
-	}
-	return &s3.PutObjectOutput{}, nil
-}
-func (m *mockS3APIWithCapture) DeleteObjects(ctx context.Context, input *s3.DeleteObjectsInput, opts ...func(*s3.Options)) (*s3.DeleteObjectsOutput, error) { //nolint:lll
-	return &s3.DeleteObjectsOutput{}, nil
-}
-
-func TestUploadParquetStreamWithError(t *testing.T) {
-	c := &S3Client{bucket: "test", client: &mockS3API{putErr: fmt.Errorf("S3 error")}}
-	rows := [][]any{{"a"}}
-	if err := c.UploadParquetStream(context.Background(), "s3://test/prefix", rows); err == nil {
-		t.Error("should fail on PutObject error")
-	}
-}
-
-func TestS3VerifyHeadBucketSuccess(t *testing.T) {
-	c := &S3Client{bucket: "test", client: &mockS3API{headErr: nil}}
-	if err := c.Verify(context.Background()); err != nil {
-		t.Errorf("Verify should succeed, got %v", err)
-	}
-}
-
-func TestRunWithClientsError(t *testing.T) { //nolint:goconst
-	m := &mockS3{bucket: "test"}
-	// mockDB with empty rows will trigger PutEmptyMarker (empty dataset) not UploadParquet
-	db := &mockDB{rows: [][]any{}}
-	entries := []FloorplanEntry{{Prefix: "bad", Query: "SELECT invalid"}}
-	if err := RunWithClients(context.Background(), m, db, entries); err != nil {
-		t.Errorf("RunWithClients should succeed with mock, got %v", err)
-	}
-	if m.markers != 1 {
-		t.Errorf("markers %d want 1", m.markers)
-	}
-}
-
-// Contract tests for review findings
-
-func TestBucketWithEmbeddedPrefix(t *testing.T) {
-	// High — Bucket values containing a prefix fail
-	cfg := &Config{BucketName: "mybucket/my-prefix", BucketRegion: "us-east-1", BucketAccessKey: "k", BucketSecretKey: "s"}
-	c, err := NewS3Client(context.Background(), cfg)
-	if err != nil {
-		t.Fatalf("NewS3Client %v", err)
-	}
-	if c.bucket != "mybucket" {
-		t.Errorf("physical bucket %q want mybucket", c.bucket)
-	}
-	if c.bucketPrefix != "my-prefix" {
-		t.Errorf("bucket prefix %q want my-prefix", c.bucketPrefix)
-	}
-	if c.Bucket() != "mybucket/my-prefix" {
-		t.Errorf("Bucket() should return raw %q", c.Bucket())
-	}
-	// physicalKey should prepend prefix
-	if got := c.physicalKey("path/year_created=2026"); got != "my-prefix/path/year_created=2026" {
-		t.Errorf("physicalKey %q", got)
-	}
-	// target parsing should include prefix in key
-	target := "s3://mybucket/my-prefix/insights/prefix/year_created=2026/month_created=12/day_created=5"
-	key := c.keyFromTarget(target)
-	if key != "my-prefix/insights/prefix/year_created=2026/month_created=12/day_created=5" {
-		t.Errorf("keyFromTarget %q", key)
-	}
-}
-
-func TestBucketSplitHelper(t *testing.T) {
-	cases := []struct{ raw, bucket, prefix string }{
-		{"mybucket", "mybucket", ""},
-		{"mybucket/prefix", "mybucket", "prefix"},
-		{"mybucket/a/b/c", "mybucket", "a/b/c"},
-		{"mybucket/", "mybucket", ""},
-	}
-	for _, c := range cases {
-		b, p := splitBucket(c.raw)
-		if b != c.bucket || p != c.prefix {
-			t.Errorf("splitBucket(%q)=%q,%q want %q,%q", c.raw, b, p, c.bucket, c.prefix)
-		}
-	}
-}
-
-func TestCleanupDeletesObjects(t *testing.T) {
-	// High — Retry cleanup is a no-op -> should list and delete
-	mock := &mockS3APIWithDeleteTracking{
-		objects: []string{ //nolint:lll
-			"my-prefix/prefix/year_created=2026/month_created=12/day_created=5/uuid1.parquet",
-			"my-prefix/prefix/year_created=2026/month_created=12/day_created=5/uuid2.parquet"},
-	}
-	c := &S3Client{bucket: "mybucket", bucketPrefix: "my-prefix", rawBucket: "mybucket/my-prefix", client: mock}
-	if err := c.Cleanup(context.Background(), "s3://mybucket/my-prefix/prefix/year_created=2026/month_created=12/day_created=5"); err != nil {
-		t.Fatalf("Cleanup %v", err)
-	}
-	if len(mock.deleted) != 2 {
-		t.Errorf("deleted %d want 2, got %v", len(mock.deleted), mock.deleted)
-	}
-}
-
-type mockS3APIWithDeleteTracking struct {
-	objects []string
-	deleted []string
-	headErr error
-	listErr error
-}
-
-func (m *mockS3APIWithDeleteTracking) HeadBucket(ctx context.Context, input *s3.HeadBucketInput, opts ...func(*s3.Options)) (*s3.HeadBucketOutput, error) { //nolint:lll
-	return nil, m.headErr
-}
-func (m *mockS3APIWithDeleteTracking) ListObjectsV2(ctx context.Context, input *s3.ListObjectsV2Input, opts ...func(*s3.Options)) (*s3.ListObjectsV2Output, error) { //nolint:lll
-	if m.listErr != nil {
-		return nil, m.listErr
-	}
-	contents := make([]types.Object, 0, len(m.objects))
-	for _, o := range m.objects {
-		contents = append(contents, types.Object{Key: aws.String(o)})
-	}
-	return &s3.ListObjectsV2Output{Contents: contents, IsTruncated: aws.Bool(false)}, nil
-}
-func (m *mockS3APIWithDeleteTracking) PutObject(ctx context.Context, input *s3.PutObjectInput, opts ...func(*s3.Options)) (*s3.PutObjectOutput, error) { //nolint:lll
-	if input.Body != nil {
-		io.Copy(io.Discard, input.Body)
-	}
-	return &s3.PutObjectOutput{}, nil
-}
-func (m *mockS3APIWithDeleteTracking) DeleteObjects(ctx context.Context, input *s3.DeleteObjectsInput, opts ...func(*s3.Options)) (*s3.DeleteObjectsOutput, error) { //nolint:lll
-	for _, o := range input.Delete.Objects {
-		m.deleted = append(m.deleted, *o.Key)
-	}
-	return &s3.DeleteObjectsOutput{}, nil
-}
-
-func TestParquetSchemaPreservesFieldNames(t *testing.T) {
-	// Critical — Generated Parquet contains no usable columns (s3.go:186 _ = schema)
-	captured := &bytes.Buffer{}
-	mock := &mockS3APIWithCapture{buf: captured}
-	c := &S3Client{bucket: "test", rawBucket: "test", client: mock}
-	fields := []FieldDesc{{Name: "id", DataTypeOID: 23}, {Name: "org_id", DataTypeOID: 25}, {Name: "display_name", DataTypeOID: 25}}
-	rows := [][]any{{int32(1), "org1", "host1"}, {int32(2), "org2", "host2"}}
-	if err := c.UploadParquetTypedWithNames(context.Background(), "s3://test/prefix", fields, rows); err != nil {
-		t.Fatalf("UploadParquetTypedWithNames %v", err)
-	}
-	if captured.Len() == 0 {
-		t.Fatal("parquet bytes empty")
-	}
-	b := captured.Bytes()
-	snippet := b
-	if len(snippet) > 500 {
-		snippet = snippet[:500]
-	}
-	if !bytes.Contains(b, []byte("id")) || !bytes.Contains(b, []byte("org_id")) || !bytes.Contains(b, []byte("display_name")) {
-		t.Errorf("parquet should contain field names id, org_id, display_name, got %q", string(snippet))
-	}
-	if !bytes.Contains(b, []byte("PAR1")) {
-		t.Error("parquet magic PAR1 missing")
-	}
-	// Verify schema is not the old colN placeholder
-	if bytes.Contains(b, []byte("col0")) {
-		t.Error("parquet should not contain col0 placeholder when real field names provided")
-	}
-}
-
-func TestParquetSchemaRequiresDefinition(t *testing.T) {
-	// Ensure schema is actually installed: if we used no schema, parquet would infer via reflection and fail on map
-	sd := parquetSchemaFromFields([]FieldDesc{{Name: "my_col", DataTypeOID: 23}, {Name: "name", DataTypeOID: 25}})
-	if sd == nil {
-		t.Fatal("schema should not be nil")
-	}
-	if sd.RootColumn == nil {
-		t.Error("schema root nil")
-	}
-	_ = sd.String()
-}
-
-func TestClowderConfigLoad(t *testing.T) {
-	// High — Clowder deployments lose database configuration
-	t.Setenv("AWS_BUCKET", "mybucket")
-	t.Setenv("FLOORPLAN_FILE", "/tmp/fp.yaml")
-	t.Setenv("POSTGRES_SERVICE_HOST", "")
-	t.Setenv("POSTGRESQL_USER", "")
-	acgJSON := `{"database": {"hostname": "clowder-host", "name": "clowder-db", "username": "clowder-user", "password": "clowder-pass"}}` //nolint:lll
-	t.Setenv("ACG_CONFIG", acgJSON)
-	cfg, err := LoadConfig()
-	if err != nil {
-		t.Fatalf("LoadConfig %v", err)
-	}
-	if cfg.DatabaseHost != "clowder-host" || cfg.DatabaseName != "clowder-db" || //nolint:lll
-		cfg.DatabaseUser != "clowder-user" || cfg.DatabasePass != "clowder-pass" {
-		t.Errorf("clowder config not loaded: %v", cfg)
-	}
-}
-
-func TestDBFieldDescriptionsPreserved(t *testing.T) {
-	// db.go:52 always returned nil -> schema-less files even with correct s3 code
-	db := &mockDB{rows: [][]any{{"a", 1}}}
-	rows, _ := db.Query(context.Background(), "SELECT id, org_id FROM t")
-	fds := rows.FieldDescriptions()
-	if len(fds) != 1 {
-		t.Errorf("FieldDescriptions should be preserved via mock, got %d", len(fds))
-	}
-	// Now test real pgxRows path via s3 typed upload: ensure field names flow through streamQueryToS3
-	m := &mockS3{bucket: "test"}
-	// Use mockRows with real field names
-	mockRowsWithNames := &mockRowsWithNames{
-		rows:   [][]any{{int32(1), "org1"}},
-		fields: []FieldDesc{{Name: "id", DataTypeOID: 23}, {Name: "org_id", DataTypeOID: 25}},
-		idx:    -1,
-	}
-	db2 := &mockDBWithCustomRows{rows: mockRowsWithNames}
-	if err := streamQueryToS3(context.Background(), m, db2, "SELECT id, org_id", "s3://test/prefix", "prefix", 1000); err != nil {
-		t.Fatalf("streamQueryToS3 %v", err)
-	}
-	if m.uploads != 1 {
-		t.Errorf("uploads %d want 1", m.uploads)
-	}
-}
-
-type mockRowsWithNames struct {
-	rows   [][]any
-	fields []FieldDesc
-	idx    int
-}
-
-func (m *mockRowsWithNames) Next() bool                     { m.idx++; return m.idx < len(m.rows) }
-func (m *mockRowsWithNames) Values() ([]any, error)         { return m.rows[m.idx], nil }
-func (m *mockRowsWithNames) FieldDescriptions() []FieldDesc { return m.fields }
-func (m *mockRowsWithNames) Close()                         {}
-func (m *mockRowsWithNames) Err() error                     { return nil }
-
-type mockDBWithCustomRows struct{ rows Rows }
-
-func (m *mockDBWithCustomRows) Ping(ctx context.Context) error { return nil }
-func (m *mockDBWithCustomRows) Close(ctx context.Context)      {}
-func (m *mockDBWithCustomRows) Query(ctx context.Context, sql string) (Rows, error) {
-	return m.rows, nil
-}
-
-func TestPutEmptyMarkerWithBucketPrefix(t *testing.T) {
-	mock := &mockS3APIWithDeleteTracking{}
-	c := &S3Client{bucket: "mybucket", bucketPrefix: "metrics", rawBucket: "mybucket/metrics", client: mock}
-	// PutEmptyMarker should use physical bucket and prefix+path key
-	// We verify via capturing PutObject key
-	capture := &mockS3APICaptureKey{}
-	c2 := &S3Client{bucket: "mybucket", bucketPrefix: "metrics", rawBucket: "mybucket/metrics", client: capture}
-	if err := c2.PutEmptyMarker(context.Background(), "insights/prefix/year_created=2026/month_created=12/day_created=5"); err != nil {
-		t.Fatal(err)
-	}
-	if capture.lastKey != "metrics/insights/prefix/year_created=2026/month_created=12/day_created=5/" {
-		t.Errorf("PutEmptyMarker key %q want metrics/...", capture.lastKey)
-	}
-	_ = c
-	_ = mock
-}
-
-type mockS3APICaptureKey struct {
-	lastKey string
-}
-
-func (m *mockS3APICaptureKey) HeadBucket(ctx context.Context, input *s3.HeadBucketInput, opts ...func(*s3.Options)) (*s3.HeadBucketOutput, error) { //nolint:lll
 	return &s3.HeadBucketOutput{}, nil
 }
-func (m *mockS3APICaptureKey) ListObjectsV2(ctx context.Context, input *s3.ListObjectsV2Input, opts ...func(*s3.Options)) (*s3.ListObjectsV2Output, error) { //nolint:lll
+
+func (f *fakeS3API) ListObjectsV2(_ context.Context, _ *s3.ListObjectsV2Input, _ ...func(*s3.Options)) (*s3.ListObjectsV2Output, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.listReqs++
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	if f.listOut != nil {
+		out := *f.listOut
+		out.Contents = append([]types.Object(nil), f.listOut.Contents...)
+		return &out, nil
+	}
 	return &s3.ListObjectsV2Output{}, nil
 }
-func (m *mockS3APICaptureKey) PutObject(ctx context.Context, input *s3.PutObjectInput, opts ...func(*s3.Options)) (*s3.PutObjectOutput, error) { //nolint:lll
-	if input.Key != nil {
-		m.lastKey = *input.Key
+
+func (f *fakeS3API) PutObject(_ context.Context, in *s3.PutObjectInput, _ ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
+	var body []byte
+	if in.Body != nil {
+		b, err := io.ReadAll(in.Body)
+		if err != nil {
+			return nil, err
+		}
+		body = b
 	}
-	if input.Body != nil {
-		io.Copy(io.Discard, input.Body)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.putErr != nil {
+		return nil, f.putErr
 	}
+	f.puts = append(f.puts, putCall{bucket: aws.ToString(in.Bucket), key: aws.ToString(in.Key), body: body})
 	return &s3.PutObjectOutput{}, nil
 }
-func (m *mockS3APICaptureKey) DeleteObjects(ctx context.Context, input *s3.DeleteObjectsInput, opts ...func(*s3.Options)) (*s3.DeleteObjectsOutput, error) { //nolint:lll
+
+func (f *fakeS3API) DeleteObjects(_ context.Context, in *s3.DeleteObjectsInput, _ ...func(*s3.Options)) (*s3.DeleteObjectsOutput, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	keys := make([]string, 0, len(in.Delete.Objects))
+	for _, o := range in.Delete.Objects {
+		keys = append(keys, aws.ToString(o.Key))
+	}
+	f.deletes = append(f.deletes, keys)
 	return &s3.DeleteObjectsOutput{}, nil
 }
 
-func TestRetryCleanupFailsIfCleanupFails(t *testing.T) {
-	orig := retrySleep
-	retrySleep = func(time.Duration) {}
-	defer func() { retrySleep = orig }()
-	mock := &mockS3FailCleanup{bucket: "test"}
-	db := &mockDBWithFail{failCount: 1, failErr: &testError{"SerializationFailure"}, rows: [][]any{{"a"}}}
-	// dumpEntry does Cleanup on retry and should fail if cleanup fails
-	// We test dumpEntry directly with a DB that fails once, then succeeds, but S3 cleanup fails
-	entries := []FloorplanEntry{{Prefix: "p", Query: "SELECT 1"}}
-	// Need to simulate dumpEntry retry: first attempt fails with retryable, then cleanup fails -> should return error
-	// For this we call dumpEntry with our mocks where cleanup fails
-	err := dumpEntry(context.Background(), mock, db, entries[0], 1000, 1)
+// captureUploader drains the streamed object, like the real multipart uploader does, and
+// records the bytes.
+type captureUploader struct {
+	mu  sync.Mutex
+	err error
+
+	keys []string
+	body [][]byte
+}
+
+//nolint:staticcheck // feature/s3/manager: the production uploader is the v1 one.
+func (u *captureUploader) Upload(
+	_ context.Context, in *s3.PutObjectInput, _ ...func(*manager.Uploader),
+) (*manager.UploadOutput, error) {
+	b, readErr := io.ReadAll(in.Body)
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.err != nil {
+		return nil, u.err
+	}
+	if readErr != nil {
+		// A failed writer closes the pipe with its own error: propagate it the way the
+		// real uploader does.
+		return nil, readErr
+	}
+	u.keys = append(u.keys, aws.ToString(in.Key))
+	u.body = append(u.body, b)
+	return &manager.UploadOutput{}, nil
+}
+
+func newS3ClientForTest(bucket string, api S3API, up objectUploader) *S3Client {
+	name, prefix := splitBucket(bucket)
+	return &S3Client{bucket: name, bucketPrefix: prefix, rawBucket: bucket, client: api, uploader: up}
+}
+
+// ---------------------------------------------------------------- fakes for exporter
+
+type uploadRecord struct {
+	target string
+	rows   int
+}
+
+type fakeUploader struct {
+	mu       sync.Mutex
+	bucket   string
+	cleanups []string
+	markers  []string
+	uploads  []uploadRecord
+	writeErr error
+}
+
+func (f *fakeUploader) Bucket() string { return f.bucket }
+
+func (f *fakeUploader) Cleanup(_ context.Context, target string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cleanups = append(f.cleanups, target)
+	return nil
+}
+
+func (f *fakeUploader) PutEmptyMarker(_ context.Context, target string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.markers = append(f.markers, target)
+	return nil
+}
+
+func (f *fakeUploader) StreamParquet(_ context.Context, target string, fields []FieldDesc, iter RowIterator, firstRow []any) error {
+	defer iter.Close()
+	rows := 0
+	if firstRow != nil {
+		rows++
+	}
+	for iter.Next() {
+		if _, err := iter.Values(); err != nil {
+			return err
+		}
+		rows++
+	}
+	if err := iter.Err(); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.writeErr != nil {
+		return f.writeErr
+	}
+	f.uploads = append(f.uploads, uploadRecord{target: target, rows: rows})
+	return nil
+}
+
+type memRows struct {
+	fields   []FieldDesc
+	rows     [][]any
+	idx      int
+	err      error
+	valueErr error
+	closed   bool
+}
+
+func newMemRows(fields []FieldDesc, rows [][]any) *memRows {
+	return &memRows{fields: fields, rows: rows}
+}
+
+func (r *memRows) Next() bool {
+	if r.idx >= len(r.rows) {
+		return false
+	}
+	r.idx++
+	return true
+}
+
+func (r *memRows) Values() ([]any, error) {
+	if r.valueErr != nil {
+		return nil, r.valueErr
+	}
+	return r.rows[r.idx-1], nil
+}
+
+func (r *memRows) FieldDescriptions() []FieldDesc { return r.fields }
+func (r *memRows) Close()                         { r.closed = true }
+func (r *memRows) Err() error                     { return r.err }
+
+type fakeDB struct {
+	rows      *memRows
+	queryErr  error
+	queries   []string
+	fetchSize []int
+}
+
+func (d *fakeDB) Ping(context.Context) error { return nil }
+
+func (d *fakeDB) Query(_ context.Context, query string, fetchSize int) (Rows, error) {
+	d.queries = append(d.queries, query)
+	d.fetchSize = append(d.fetchSize, fetchSize)
+	if d.queryErr != nil {
+		return nil, d.queryErr
+	}
+	return d.rows, nil
+}
+
+func (d *fakeDB) Close(context.Context) {}
+
+// ---------------------------------------------------------------- helpers
+
+func intPtr(v int) *int { return &v }
+
+func withRetrySleep(t *testing.T, fn func(time.Duration)) {
+	t.Helper()
+	old := retrySleep
+	retrySleep = fn
+	t.Cleanup(func() { retrySleep = old })
+}
+
+// readParquet decodes an object into rows plus the schema it was written with.
+func readParquet(t *testing.T, data []byte) (*parquetschema.SchemaDefinition, []map[string]any) {
+	t.Helper()
+	fr, err := goparquet.NewFileReader(bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("open parquet: %v", err)
+	}
+	var rows []map[string]any
+	for {
+		row, err := fr.NextRow()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("read row: %v", err)
+		}
+		rows = append(rows, row)
+	}
+	return fr.GetSchemaDefinition(), rows
+}
+
+// ---------------------------------------------------------------- unit tests
+
+func TestChunksizeFor(t *testing.T) {
+	tests := []struct {
+		name string
+		in   *int
+		want int
+	}{
+		{"absent defaults to 1000", nil, 1000},
+		{"explicit value", intPtr(250), 250},
+		{"zero means one object", intPtr(0), 0},
+		{"negative means one object", intPtr(-5), 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := chunksizeFor(FloorplanEntry{Chunksize: tc.in}); got != tc.want {
+				t.Fatalf("chunksizeFor() = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestS3Path(t *testing.T) {
+	got := s3Path("series/", time.Date(2026, 12, 5, 1, 2, 3, 0, time.UTC))
+	want := "series/year_created=2026/month_created=12/day_created=5"
+	if got != want {
+		t.Fatalf("s3Path() = %q, want %q", got, want)
+	}
+}
+
+func TestRetryDelay(t *testing.T) {
+	if got := retryDelay(1); got != 5*time.Second {
+		t.Fatalf("first retry delay = %v, want 5s", got)
+	}
+	if got := retryDelay(2); got != 10*time.Second {
+		t.Fatalf("second retry delay = %v, want 10s", got)
+	}
+}
+
+func TestIsRetryable(t *testing.T) {
+	pgErr := func(code string) error {
+		return fmt.Errorf("query failed: %w", &pgconn.PgError{Code: code, Message: "boom"})
+	}
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"serialization failure", pgErr("40001"), true},
+		{"deadlock", pgErr("40P01"), true},
+		{"unique violation", pgErr("23505"), false},
+		{"connection error", &pgconn.ConnectError{}, true},
+		{"network error", &net.OpError{Op: "dial", Err: errors.New("refused")}, true},
+		{"plain error", errors.New("40001 in the text"), false},
+		{"s3 error", errors.New("access denied"), false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isRetryable(tc.err); got != tc.want {
+				t.Fatalf("isRetryable(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNormalizeEndpoint(t *testing.T) {
+	tests := map[string]string{
+		"":                          "",
+		"minio.example:9000":        "https://minio.example:9000",
+		"http://minio.example:9000": "http://minio.example:9000",
+		"https://s3.example":        "https://s3.example",
+		"  host.name  ":             "https://host.name",
+	}
+	for in, want := range tests {
+		if got := normalizeEndpoint(in); got != want {
+			t.Fatalf("normalizeEndpoint(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// The DSN assertions below parse the result instead of comparing it to a URL literal. The
+// expectation is the same, but a postgres DSN with an inline userinfo password in the source
+// is indistinguishable from a leaked credential to a leak scanner (PwnedAlert reported this
+// test as a password leak), and `// notsecret` on the password alone does not cover it.
+
+func TestDSNFromConfig(t *testing.T) {
+	cfg := &Config{
+		DatabaseHost:    "db.internal:5432",
+		DatabaseUser:    "user",
+		DatabasePass:    "p@ss/w#rd%?", // notsecret: a fixture that proves reserved characters are encoded
+		DatabaseName:    "floorist",
+		DatabaseSSLMode: "require",
+	}
+	dsn, err := dsnFromConfig(cfg)
+	if err != nil {
+		t.Fatalf("dsnFromConfig: %v", err)
+	}
+	u, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatalf("url.Parse(%q): %v", dsn, err)
+	}
+	if got, want := u.User.String(), "user:p%40ss%2Fw%23rd%25%3F"; got != want {
+		t.Errorf("userinfo = %q, want %q", got, want)
+	}
+	if got, want := u.Scheme, "postgres"; got != want {
+		t.Errorf("scheme = %q, want %q", got, want)
+	}
+	if got, want := u.Host, "db.internal:5432"; got != want {
+		t.Errorf("host = %q, want %q", got, want)
+	}
+	if got, want := u.Path, "/floorist"; got != want {
+		t.Errorf("path = %q, want %q", got, want)
+	}
+	if got, want := u.RawQuery, "sslmode=require"; got != want {
+		t.Errorf("query = %q, want %q", got, want)
+	}
+}
+
+func TestDSNFromConfigOmitsSSLMode(t *testing.T) {
+	dsn, err := dsnFromConfig(&Config{DatabaseHost: "db", DatabaseUser: "u", DatabasePass: "p", DatabaseName: "d"})
+	if err != nil {
+		t.Fatalf("dsnFromConfig: %v", err)
+	}
+	u, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatalf("url.Parse(%q): %v", dsn, err)
+	}
+	if u.RawQuery != "" {
+		t.Fatalf("dsnFromConfig() = %q, want no query: sslmode must not be forced", dsn)
+	}
+	if got, want := u.Host, "db"; got != want {
+		t.Errorf("host = %q, want %q", got, want)
+	}
+	if got, want := u.Path, "/d"; got != want {
+		t.Errorf("path = %q, want %q", got, want)
+	}
+}
+
+// ---------------------------------------------------------------- parquet schema
+
+func TestParquetSchemaTypes(t *testing.T) {
+	tests := []struct {
+		name     string
+		oid      uint32
+		wantType parquet.Type
+		wantConv *parquet.ConvertedType
+	}{
+		{"bool", oidBool, parquet.Type_BOOLEAN, nil},
+		{"bytea", oidBytea, parquet.Type_BYTE_ARRAY, nil},
+		{"int2", oidInt2, parquet.Type_INT64, nil},
+		{"int4", oidInt4, parquet.Type_INT64, nil},
+		{"int8", oidInt8, parquet.Type_INT64, nil},
+		{"float4", oidFloat4, parquet.Type_DOUBLE, nil},
+		{"float8", oidFloat8, parquet.Type_DOUBLE, nil},
+		{"numeric", oidNumeric, parquet.Type_DOUBLE, nil},
+		{"date", oidDate, parquet.Type_INT32, parquet.ConvertedTypePtr(parquet.ConvertedType_DATE)},
+		{"timestamp", oidTimestamp, parquet.Type_INT64, parquet.ConvertedTypePtr(parquet.ConvertedType_TIMESTAMP_MILLIS)},
+		{"timestamptz", oidTimestamptz, parquet.Type_INT64, parquet.ConvertedTypePtr(parquet.ConvertedType_TIMESTAMP_MILLIS)},
+		{"text", 25, parquet.Type_BYTE_ARRAY, parquet.ConvertedTypePtr(parquet.ConvertedType_UTF8)},
+		{"json", 114, parquet.Type_BYTE_ARRAY, parquet.ConvertedTypePtr(parquet.ConvertedType_UTF8)},
+		{"array", 1007, parquet.Type_BYTE_ARRAY, parquet.ConvertedTypePtr(parquet.ConvertedType_UTF8)},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			sd, err := parquetSchemaFromFields([]FieldDesc{{Name: "c", DataTypeOID: tc.oid}})
+			if err != nil {
+				t.Fatalf("parquetSchemaFromFields: %v", err)
+			}
+			col := sd.RootColumn.Children[0].SchemaElement
+			if got := col.GetType(); got != tc.wantType {
+				t.Fatalf("type = %v, want %v", got, tc.wantType)
+			}
+			if tc.wantConv == nil {
+				if col.ConvertedType != nil {
+					t.Fatalf("converted type = %v, want none", col.GetConvertedType())
+				}
+				return
+			}
+			if col.GetConvertedType() != *tc.wantConv {
+				t.Fatalf("converted type = %v, want %v", col.GetConvertedType(), *tc.wantConv)
+			}
+		})
+	}
+}
+
+func TestParquetSchemaRejectsDuplicateColumns(t *testing.T) {
+	_, err := parquetSchemaFromFields([]FieldDesc{{Name: "a", DataTypeOID: oidInt4}, {Name: "a", DataTypeOID: oidInt4}})
 	if err == nil {
-		t.Error("dumpEntry should fail when cleanup fails")
-	}
-	if !contains(err.Error(), "cleanup") {
-		t.Errorf("error should mention cleanup, got %v", err)
+		t.Fatal("expected an error for duplicate column names")
 	}
 }
 
-type mockS3FailCleanup struct {
-	bucket  string
-	uploads int
-	markers int
+func TestParquetSchemaKeepsColumnNamesVerbatim(t *testing.T) {
+	sd, err := parquetSchemaFromFields([]FieldDesc{{Name: "Total % (usd)", DataTypeOID: oidFloat8}})
+	if err != nil {
+		t.Fatalf("parquetSchemaFromFields: %v", err)
+	}
+	if got := sd.RootColumn.Children[0].SchemaElement.Name; got != "Total % (usd)" {
+		t.Fatalf("column name = %q, want it verbatim", got)
+	}
 }
 
-func (m *mockS3FailCleanup) Bucket() string                   { return m.bucket }
-func (m *mockS3FailCleanup) Verify(ctx context.Context) error { return nil }
-func (m *mockS3FailCleanup) Cleanup(ctx context.Context, target string) error {
-	return fmt.Errorf("cleanup fail")
+// ---------------------------------------------------------------- parquet values
+
+func TestParquetRoundTrip(t *testing.T) {
+	ts := time.Date(2026, 12, 5, 10, 11, 12, 345_000_000, time.UTC)
+	tests := []struct {
+		name  string
+		oid   uint32
+		in    any
+		check func(t *testing.T, got any)
+	}{
+		{
+			name: "bool", oid: oidBool, in: true,
+			check: func(t *testing.T, got any) {
+				if got != true {
+					t.Fatalf("got %v", got)
+				}
+			},
+		},
+		{
+			name: "int2 widens to int64", oid: oidInt2, in: int16(7),
+			check: func(t *testing.T, got any) {
+				if got != int64(7) {
+					t.Fatalf("got %T %v", got, got)
+				}
+			},
+		},
+		{
+			name: "int4 widens to int64", oid: oidInt4, in: int32(9),
+			check: func(t *testing.T, got any) {
+				if got != int64(9) {
+					t.Fatalf("got %T %v", got, got)
+				}
+			},
+		},
+		{
+			name: "float4 widens to double", oid: oidFloat4, in: float32(1.5),
+			check: func(t *testing.T, got any) {
+				if got != float64(1.5) {
+					t.Fatalf("got %T %v", got, got)
+				}
+			},
+		},
+		{
+			name: "numeric becomes double", oid: oidNumeric,
+			in: pgtype.Numeric{Int: big.NewInt(1234), Exp: -2, Valid: true},
+			check: func(t *testing.T, got any) {
+				if got != float64(12.34) {
+					t.Fatalf("got %T %v", got, got)
+				}
+			},
+		},
+		{
+			name: "date stays a parquet date", oid: oidDate, in: ts,
+			check: func(t *testing.T, got any) {
+				want := int32(ts.Unix() / secondsPerDay)
+				if got != want {
+					t.Fatalf("got %T %v, want %v", got, got, want)
+				}
+			},
+		},
+		{
+			name: "timestamp keeps milliseconds", oid: oidTimestamptz, in: ts,
+			check: func(t *testing.T, got any) {
+				if got != ts.UnixMilli() {
+					t.Fatalf("got %T %v, want %v", got, got, ts.UnixMilli())
+				}
+			},
+		},
+		{
+			name: "text", oid: 25, in: "hello",
+			check: func(t *testing.T, got any) {
+				if string(got.([]byte)) != "hello" {
+					t.Fatalf("got %v", got)
+				}
+			},
+		},
+		{
+			name: "json is serialised", oid: 114, in: map[string]any{"a": 1},
+			check: func(t *testing.T, got any) {
+				if string(got.([]byte)) != `{"a":1}` {
+					t.Fatalf("got %s", got)
+				}
+			},
+		},
+		{
+			name: "array is serialised", oid: 1007, in: []any{int64(1), int64(2)},
+			check: func(t *testing.T, got any) {
+				if string(got.([]byte)) != "[1,2]" {
+					t.Fatalf("got %s", got)
+				}
+			},
+		},
+		{
+			name: "bytea keeps its bytes", oid: oidBytea, in: []byte{0xff, 0x00, 0x01},
+			check: func(t *testing.T, got any) {
+				if !bytes.Equal(got.([]byte), []byte{0xff, 0x00, 0x01}) {
+					t.Fatalf("got %v", got)
+				}
+			},
+		},
+		{
+			name: "uuid becomes a string", oid: 2950,
+			in: [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+			check: func(t *testing.T, got any) {
+				if string(got.([]byte)) != "01020304-0506-0708-090a-0b0c0d0e0f10" {
+					t.Fatalf("got %s", got)
+				}
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			up := &captureUploader{}
+			c := newS3ClientForTest("bucket", &fakeS3API{}, up)
+			fields := []FieldDesc{{Name: "c", DataTypeOID: tc.oid}}
+			if err := c.StreamParquet(context.Background(), "s3://bucket/p", fields, &sliceIterator{rows: [][]any{{tc.in}}}, nil); err != nil {
+				t.Fatalf("StreamParquet: %v", err)
+			}
+			if len(up.body) != 1 {
+				t.Fatalf("uploaded %d objects, want 1", len(up.body))
+			}
+			_, rows := readParquet(t, up.body[0])
+			if len(rows) != 1 {
+				t.Fatalf("read %d rows, want 1", len(rows))
+			}
+			tc.check(t, rows[0]["c"])
+		})
+	}
 }
-func (m *mockS3FailCleanup) PutEmptyMarker(ctx context.Context, path string) error {
-	m.markers++
-	return nil
+
+func TestParquetRoundTripNull(t *testing.T) {
+	up := &captureUploader{}
+	c := newS3ClientForTest("bucket", &fakeS3API{}, up)
+	fields := []FieldDesc{{Name: "c", DataTypeOID: oidInt4}}
+	if err := c.StreamParquet(context.Background(), "s3://bucket/p", fields, &sliceIterator{rows: [][]any{{nil}}}, nil); err != nil {
+		t.Fatalf("StreamParquet: %v", err)
+	}
+	_, rows := readParquet(t, up.body[0])
+	if len(rows) != 1 {
+		t.Fatalf("read %d rows, want 1", len(rows))
+	}
+	if v, ok := rows[0]["c"]; ok && v != nil {
+		t.Fatalf("expected a null value, got %v", v)
+	}
 }
-func (m *mockS3FailCleanup) UploadParquet(ctx context.Context, target string, rows [][]any) error {
-	m.uploads++
-	return nil
+
+func TestParquetRejectsRowWiderThanSchema(t *testing.T) {
+	up := &captureUploader{}
+	c := newS3ClientForTest("bucket", &fakeS3API{}, up)
+	fields := []FieldDesc{{Name: "a", DataTypeOID: oidInt4}}
+	err := c.StreamParquet(context.Background(), "s3://bucket/p", fields, &sliceIterator{rows: [][]any{{int32(1), int32(2)}}}, nil)
+	if err == nil {
+		t.Fatal("expected an error for a row wider than the schema")
+	}
+	if len(up.body) != 0 {
+		t.Fatal("no object must be uploaded for an invalid row")
+	}
 }
-func (m *mockS3FailCleanup) UploadParquetTyped(ctx context.Context, target string, oids []uint32, rows [][]any) error {
-	m.uploads++
-	return nil
+
+func TestParquetSchemaErrorDoesNotUpload(t *testing.T) {
+	up := &captureUploader{}
+	c := newS3ClientForTest("bucket", &fakeS3API{}, up)
+	iter := &sliceIterator{rows: [][]any{{"x"}}}
+	if err := c.StreamParquet(context.Background(), "s3://bucket/p", nil, iter, nil); err == nil {
+		t.Fatal("expected an error for an empty schema")
+	}
+	if len(up.body) != 0 {
+		t.Fatal("no object must be uploaded when the schema is invalid")
+	}
 }
-func (m *mockS3FailCleanup) UploadParquetTypedWithNames(ctx context.Context, target string, fields []FieldDesc, rows [][]any) error {
-	m.uploads++
-	return nil
+
+func TestStreamParquetUploadFailureDoesNotLeakGoroutine(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	up := &captureUploader{err: errors.New("403 access denied")}
+	c := newS3ClientForTest("bucket", &fakeS3API{}, up)
+	rows := make([][]any, 5000)
+	for i := range rows {
+		rows[i] = []any{int64(i)}
+	}
+	err := c.StreamParquet(context.Background(), "s3://bucket/p",
+		[]FieldDesc{{Name: "c", DataTypeOID: oidInt8}}, &sliceIterator{rows: rows}, nil)
+	if err == nil {
+		t.Fatal("expected the upload error to be returned")
+	}
 }
-func (m *mockS3FailCleanup) UploadParquetStreamTyped(ctx context.Context, target string, oids []uint32, rows [][]any) error {
-	m.uploads++
-	return nil
+
+// ---------------------------------------------------------------- key derivation
+
+func TestObjectKeysAgree(t *testing.T) {
+	c := newS3ClientForTest("bucket/embedded/prefix", &fakeS3API{}, &captureUploader{})
+	target := "s3://bucket/embedded/prefix/series/year_created=2026/month_created=12/day_created=5"
+
+	prefix := c.objectKey(target)
+	if want := "embedded/prefix/series/year_created=2026/month_created=12/day_created=5"; prefix != want {
+		t.Fatalf("objectKey() = %q, want %q", prefix, want)
+	}
+	uploadKey := c.objectKey(target, newObjectName())
+	if want := prefix + "/"; len(uploadKey) <= len(want) || uploadKey[:len(want)] != want {
+		t.Fatalf("upload key %q is not under the cleanup prefix %q", uploadKey, prefix)
+	}
+	if got := c.objectKey(target) + "/"; got != prefix+"/" {
+		t.Fatalf("marker key %q is not the cleanup prefix", got)
+	}
 }
-func (m *mockS3FailCleanup) StreamParquetFromIterator(ctx context.Context, target string, fields []FieldDesc, iter RowIterator, firstRow []any) error { //nolint:lll
-	m.uploads++
-	return nil
+
+func TestNewObjectName(t *testing.T) {
+	name := newObjectName()
+	if len(name) != 32+len(parquetFileSuffix) {
+		t.Fatalf("object name %q is not a hex uuid with the parquet suffix", name)
+	}
+	if name[len(name)-len(parquetFileSuffix):] != parquetFileSuffix {
+		t.Fatalf("object name %q does not end with %q", name, parquetFileSuffix)
+	}
+	if a, b := newObjectName(), newObjectName(); a == b {
+		t.Fatal("object names are not unique")
+	}
+}
+
+func TestPutEmptyMarker(t *testing.T) {
+	api := &fakeS3API{}
+	c := newS3ClientForTest("bucket/prefix", api, &captureUploader{})
+	key := "s3://bucket/prefix/series/year_created=2026/month_created=12/day_created=5"
+	if err := c.PutEmptyMarker(context.Background(), key); err != nil {
+		t.Fatalf("PutEmptyMarker: %v", err)
+	}
+	if len(api.puts) != 1 {
+		t.Fatalf("put %d objects, want 1", len(api.puts))
+	}
+	if want := "prefix/series/year_created=2026/month_created=12/day_created=5/"; api.puts[0].key != want {
+		t.Fatalf("marker key = %q, want %q", api.puts[0].key, want)
+	}
+	if api.puts[0].bucket != "bucket" {
+		t.Fatalf("marker bucket = %q, want %q", api.puts[0].bucket, "bucket")
+	}
+}
+
+func TestCleanupDeletesEveryPage(t *testing.T) {
+	api := &fakeS3API{listOut: &s3.ListObjectsV2Output{
+		Contents: []types.Object{
+			{Key: aws.String("prefix/a/1.parquet")},
+			{Key: aws.String("prefix/a/2.parquet")},
+		},
+	}}
+	c := newS3ClientForTest("bucket/prefix", api, &captureUploader{})
+	if err := c.Cleanup(context.Background(), "s3://bucket/prefix/a"); err != nil {
+		t.Fatalf("Cleanup: %v", err)
+	}
+	if len(api.deletes) != 1 || len(api.deletes[0]) != 2 {
+		t.Fatalf("deleted %v, want both objects", api.deletes)
+	}
+}
+
+func TestCleanupStopsWhenListFails(t *testing.T) {
+	api := &fakeS3API{listErr: errors.New("no such bucket")}
+	c := newS3ClientForTest("bucket", api, &captureUploader{})
+	if err := c.Cleanup(context.Background(), "s3://bucket/a"); err == nil {
+		t.Fatal("expected the list error to be returned")
+	}
+}
+
+func TestVerifyFallsBackToListing(t *testing.T) {
+	api := &fakeS3API{headErr: errors.New("AccessDenied")}
+	c := newS3ClientForTest("bucket", api, &captureUploader{})
+	if err := c.Verify(context.Background()); err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	if api.listReqs != 1 {
+		t.Fatalf("listed %d times, want 1", api.listReqs)
+	}
+}
+
+// ---------------------------------------------------------------- dump execution
+
+func TestDumpEntryValidatesEntry(t *testing.T) {
+	tests := []struct {
+		name  string
+		entry FloorplanEntry
+	}{
+		{"empty prefix", FloorplanEntry{Query: "select 1"}},
+		{"blank prefix", FloorplanEntry{Prefix: "  ", Query: "select 1"}},
+		{"empty query", FloorplanEntry{Prefix: "s3://b/p"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			db := &fakeDB{rows: newMemRows(nil, nil)}
+			err := dumpEntry(context.Background(), &fakeUploader{bucket: "b"}, db, tc.entry, 1)
+			if err == nil {
+				t.Fatal("expected a validation error")
+			}
+			if len(db.queries) != 0 {
+				t.Fatalf("query was executed despite invalid config: %v", db.queries)
+			}
+		})
+	}
+}
+
+func TestDumpEntryChunks(t *testing.T) {
+	fields := []FieldDesc{{Name: "c", DataTypeOID: oidInt4}}
+	rows := make([][]any, 2500)
+	for i := range rows {
+		rows[i] = []any{int32(i)}
+	}
+	db := &fakeDB{rows: newMemRows(fields, rows)}
+	up := &fakeUploader{bucket: "b"}
+
+	entry := FloorplanEntry{Prefix: "s3://b/p", Query: "select c", Chunksize: intPtr(1000)}
+	if err := dumpEntry(context.Background(), up, db, entry, 1); err != nil {
+		t.Fatalf("dumpEntry: %v", err)
+	}
+	if len(db.fetchSize) != 1 || db.fetchSize[0] != 1000 {
+		t.Fatalf("fetch sizes = %v, want [1000]", db.fetchSize)
+	}
+	if len(up.uploads) != 3 {
+		t.Fatalf("uploaded %d objects, want 3", len(up.uploads))
+	}
+	wantRows := []int{1000, 1000, 500}
+	for i, want := range wantRows {
+		if up.uploads[i].rows != want {
+			t.Fatalf("object %d has %d rows, want %d", i, up.uploads[i].rows, want)
+		}
+		if up.uploads[i].target == "" {
+			t.Fatalf("object %d has no target", i)
+		}
+	}
+}
+
+func TestDumpEntryChunkSizeZeroStreamsOneObject(t *testing.T) {
+	fields := []FieldDesc{{Name: "c", DataTypeOID: oidInt4}}
+	rows := make([][]any, 100)
+	for i := range rows {
+		rows[i] = []any{int32(i)}
+	}
+	db := &fakeDB{rows: newMemRows(fields, rows)}
+	up := &fakeUploader{bucket: "b"}
+
+	entry := FloorplanEntry{Prefix: "s3://b/p", Query: "select c", Chunksize: intPtr(0)}
+	if err := dumpEntry(context.Background(), up, db, entry, 1); err != nil {
+		t.Fatalf("dumpEntry: %v", err)
+	}
+	if len(up.uploads) != 1 {
+		t.Fatalf("uploaded %d objects, want 1", len(up.uploads))
+	}
+	if up.uploads[0].rows != 100 {
+		t.Fatalf("object has %d rows, want 100", up.uploads[0].rows)
+	}
+	if len(up.markers) != 0 {
+		t.Fatalf("wrote %d markers, want none", len(up.markers))
+	}
+}
+
+func TestDumpEntryEmptyResultWritesMarker(t *testing.T) {
+	for _, chunksize := range []int{0, 1000} {
+		t.Run(fmt.Sprintf("chunksize=%d", chunksize), func(t *testing.T) {
+			db := &fakeDB{rows: newMemRows([]FieldDesc{{Name: "c", DataTypeOID: oidInt4}}, nil)}
+			up := &fakeUploader{bucket: "b"}
+			entry := FloorplanEntry{Prefix: "s3://b/p", Query: "select c", Chunksize: intPtr(chunksize)}
+			if err := dumpEntry(context.Background(), up, db, entry, 1); err != nil {
+				t.Fatalf("dumpEntry: %v", err)
+			}
+			if len(up.uploads) != 0 {
+				t.Fatalf("uploaded %d objects, want none", len(up.uploads))
+			}
+			if len(up.markers) != 1 {
+				t.Fatalf("wrote %d markers, want 1", len(up.markers))
+			}
+		})
+	}
+}
+
+func TestDumpEntryRetriesSerializationFailure(t *testing.T) {
+	var delays []time.Duration
+	withRetrySleep(t, func(d time.Duration) { delays = append(delays, d) })
+
+	fields := []FieldDesc{{Name: "c", DataTypeOID: oidInt4}}
+	attempts := 0
+	db := &flakyDB{
+		rows: newMemRows(fields, [][]any{{int32(1)}}),
+		fail: func(attempt int) error {
+			attempts = attempt
+			if attempt < 3 {
+				return &pgconn.PgError{Code: sqlstateSerializationFailure}
+			}
+			return nil
+		},
+	}
+	up := &fakeUploader{bucket: "b"}
+	if err := dumpEntry(context.Background(), up, db, FloorplanEntry{Prefix: "s3://b/p", Query: "select c"}, 1); err != nil {
+		t.Fatalf("dumpEntry: %v", err)
+	}
+	if attempts != 3 {
+		t.Fatalf("made %d attempts, want 3", attempts)
+	}
+	if len(up.cleanups) != 2 {
+		t.Fatalf("cleaned up %d times, want 2", len(up.cleanups))
+	}
+	if len(delays) != 2 || delays[0] != 5*time.Second || delays[1] != 10*time.Second {
+		t.Fatalf("delays = %v, want [5s 10s]", delays)
+	}
+	if len(up.uploads) != 1 {
+		t.Fatalf("uploaded %d objects, want 1", len(up.uploads))
+	}
+}
+
+func TestDumpEntryDoesNotRetryPermanentError(t *testing.T) {
+	var delays []time.Duration
+	withRetrySleep(t, func(d time.Duration) { delays = append(delays, d) })
+
+	db := &flakyDB{
+		rows: newMemRows(nil, nil),
+		fail: func(int) error { return &pgconn.PgError{Code: "42P01"} },
+	}
+	up := &fakeUploader{bucket: "b"}
+	err := dumpEntry(context.Background(), up, db, FloorplanEntry{Prefix: "s3://b/p", Query: "select c"}, 1)
+	if err == nil {
+		t.Fatal("expected the error to be returned")
+	}
+	if len(delays) != 0 {
+		t.Fatalf("waited %v before giving up", delays)
+	}
+	if len(up.cleanups) != 0 {
+		t.Fatalf("cleaned up %d times for a permanent error", len(up.cleanups))
+	}
+}
+
+func TestDumpEntryRetriesExhausted(t *testing.T) {
+	withRetrySleep(t, func(time.Duration) {})
+
+	db := &flakyDB{
+		rows: newMemRows(nil, nil),
+		fail: func(int) error { return &pgconn.PgError{Code: sqlstateDeadlockDetected} },
+	}
+	up := &fakeUploader{bucket: "b"}
+	err := dumpEntry(context.Background(), up, db, FloorplanEntry{Prefix: "s3://b/p", Query: "select c"}, 1)
+	if err == nil || !containsStr(err.Error(), "retries exhausted") {
+		t.Fatalf("expected a retries-exhausted error, got %v", err)
+	}
+	if len(up.cleanups) != 2 {
+		t.Fatalf("cleaned up %d times, want 2", len(up.cleanups))
+	}
+}
+
+type flakyDB struct {
+	rows     *memRows
+	fail     func(attempt int) error
+	attempts int
+}
+
+func (d *flakyDB) Ping(context.Context) error { return nil }
+
+func (d *flakyDB) Query(context.Context, string, int) (Rows, error) {
+	d.attempts++
+	if err := d.fail(d.attempts); err != nil {
+		return nil, err
+	}
+	return d.rows, nil
+}
+
+func (d *flakyDB) Close(context.Context) {}
+
+func containsStr(s, sub string) bool { return bytes.Contains([]byte(s), []byte(sub)) }
+
+func TestRunWithClientsEmptyFloorplanIsNotAnError(t *testing.T) {
+	err := RunWithClients(context.Background(), &fakeUploader{bucket: "b"}, &fakeDB{}, nil)
+	if err != nil {
+		t.Fatalf("empty floorplan returned an error: %v", err)
+	}
+}
+
+func TestRunWithClientsReportsPartialFailure(t *testing.T) {
+	db := &fakeDB{rows: newMemRows([]FieldDesc{{Name: "c", DataTypeOID: oidInt4}}, [][]any{{int32(1)}})}
+	entries := []FloorplanEntry{
+		{Prefix: "s3://b/good", Query: "select 1"},
+		{Prefix: "", Query: "select 2"},
+	}
+	err := RunWithClients(context.Background(), &fakeUploader{bucket: "b"}, db, entries)
+	if err == nil {
+		t.Fatal("expected a partial failure to be reported")
+	}
+	if len(db.queries) != 1 {
+		t.Fatalf("executed %d queries, want 1 (the valid entry only)", len(db.queries))
+	}
+}
+
+// ---------------------------------------------------------------- configuration
+
+func TestLoadConfigFromClowderFile(t *testing.T) {
+	dir := t.TempDir()
+	floorplan := filepath.Join(dir, "floorplan.yml")
+	if err := os.WriteFile(floorplan, []byte("- prefix: s3://b/p\n  query: select 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	acg := filepath.Join(dir, "acg.json")
+	clowderConfig := `{"database":{"hostname":"clowder-db","name":"cdb","username":"cuser","password":"cpass"}}`
+	if err := os.WriteFile(acg, []byte(clowderConfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ACG_CONFIG", acg)
+	t.Setenv("CLOWDER_ENABLED", "")
+	t.Setenv("AWS_BUCKET", "bucket")
+	t.Setenv("AWS_ENDPOINT", "minio.example:9000")
+	t.Setenv("FLOORPLAN_FILE", floorplan)
+	t.Setenv("POSTGRES_SERVICE_HOST", "")
+	t.Setenv("POSTGRESQL_DATABASE", "")
+	t.Setenv("POSTGRESQL_USER", "")
+	t.Setenv("POSTGRESQL_PASSWORD", "")
+
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if cfg.DatabaseHost != "clowder-db" || cfg.DatabaseName != "cdb" || cfg.DatabaseUser != "cuser" || cfg.DatabasePass != "cpass" {
+		t.Fatalf("database config not taken from ACG_CONFIG: %+v", cfg)
+	}
+	if cfg.BucketEndpoint != "minio.example:9000" {
+		t.Fatalf("endpoint = %q, want it unmodified", cfg.BucketEndpoint)
+	}
+}
+
+func TestLoadConfigValidation(t *testing.T) {
+	dir := t.TempDir()
+	floorplan := filepath.Join(dir, "floorplan.yml")
+	if err := os.WriteFile(floorplan, []byte("- prefix: s3://b/p\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	base := map[string]string{
+		"AWS_BUCKET":            "bucket",
+		"FLOORPLAN_FILE":        floorplan,
+		"POSTGRES_SERVICE_HOST": "db",
+		"POSTGRESQL_DATABASE":   "d",
+		"POSTGRESQL_USER":       "u",
+		"POSTGRESQL_PASSWORD":   "p",
+	}
+	tests := []struct {
+		name   string
+		remove string
+		set    map[string]string
+	}{
+		{name: "no bucket", remove: "AWS_BUCKET"},
+		{name: "no floorplan", remove: "FLOORPLAN_FILE"},
+		{name: "missing floorplan file", set: map[string]string{"FLOORPLAN_FILE": filepath.Join(dir, "nope.yml")}},
+		{name: "no database host", remove: "POSTGRES_SERVICE_HOST"},
+		{name: "no database name", remove: "POSTGRESQL_DATABASE"},
+		{name: "no database user", remove: "POSTGRESQL_USER"},
+		{name: "no database password", remove: "POSTGRESQL_PASSWORD"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			for k, v := range base {
+				t.Setenv(k, v)
+			}
+			t.Setenv("ACG_CONFIG", "")
+			if tc.remove != "" {
+				t.Setenv(tc.remove, "")
+			}
+			for k, v := range tc.set {
+				t.Setenv(k, v)
+			}
+			if _, err := LoadConfig(); err == nil {
+				t.Fatal("expected a validation error")
+			}
+		})
+	}
+}
+
+func TestDumpOnceQueryError(t *testing.T) {
+	db := &fakeDB{queryErr: errors.New("boom")}
+	up := &fakeUploader{bucket: "b"}
+	err := dumpOnce(context.Background(), up, db, "select 1", "s3://b/p", 10, 1)
+	if err == nil {
+		t.Fatal("expected the query error")
+	}
+	if len(up.uploads) != 0 || len(up.markers) != 0 {
+		t.Fatal("nothing must be written when the query fails")
+	}
+}
+
+func TestDumpOnceRowsError(t *testing.T) {
+	fields := []FieldDesc{{Name: "c", DataTypeOID: oidInt4}}
+	rows := newMemRows(fields, [][]any{{int32(1)}})
+	rows.err = errors.New("connection reset")
+	up := &fakeUploader{bucket: "b"}
+	if err := dumpOnce(context.Background(), up, &fakeDB{rows: rows}, "select 1", "s3://b/p", 0, 1); err == nil {
+		t.Fatal("expected the iteration error")
+	}
+}
+
+func TestStreamParquetClosesIterator(t *testing.T) {
+	fields := []FieldDesc{{Name: "c", DataTypeOID: oidInt4}}
+	rows := newMemRows(fields, [][]any{{int32(1)}})
+	up := &captureUploader{}
+	c := newS3ClientForTest("bucket", &fakeS3API{}, up)
+	if err := c.StreamParquet(context.Background(), "s3://bucket/p", fields, rows, nil); err != nil {
+		t.Fatalf("StreamParquet: %v", err)
+	}
+	if !rows.closed {
+		t.Fatal("the iterator was not closed")
+	}
+}
+
+// ---------------------------------------------------------------- coverage of plumbing
+
+func TestSetupLogging(t *testing.T) {
+	t.Cleanup(func() { SetupLogging("") })
+	SetupLogging("debug")
+	if !slog.Default().Enabled(context.Background(), slog.LevelDebug) {
+		t.Fatal("LOGLEVEL=debug did not enable debug logging")
+	}
+	SetupLogging("")
+	if slog.Default().Enabled(context.Background(), slog.LevelDebug) {
+		t.Fatal("the default level must stay at info")
+	}
+	SetupLogging("not-a-level")
+	if slog.Default().Enabled(context.Background(), slog.LevelDebug) {
+		t.Fatal("an unknown level must fall back to info")
+	}
+}
+
+func TestLoadFloorplan(t *testing.T) {
+	dir := t.TempDir()
+	good := filepath.Join(dir, "good.yml")
+	content := "- prefix: s3://bucket/a\n  query: select 1\n  chunksize: 10\n"
+	if err := os.WriteFile(good, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := LoadFloorplan(good)
+	if err != nil {
+		t.Fatalf("LoadFloorplan: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Prefix != "s3://bucket/a" || entries[0].Chunksize == nil || *entries[0].Chunksize != 10 {
+		t.Fatalf("unexpected entries: %+v", entries)
+	}
+
+	bad := filepath.Join(dir, "bad.yml")
+	if err := os.WriteFile(bad, []byte("not: [valid\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadFloorplan(bad); err == nil {
+		t.Fatal("expected a parse error")
+	}
+	if _, err := LoadFloorplan(filepath.Join(dir, "missing.yml")); err == nil {
+		t.Fatal("expected a read error")
+	}
+}
+
+func TestRunFailsBeforeConnectingOnBadFloorplan(t *testing.T) {
+	if err := Run(context.Background(), &Config{FloorplanFile: filepath.Join(t.TempDir(), "missing.yml")}); err == nil {
+		t.Fatal("expected Run to fail on a missing floorplan")
+	}
+}
+
+func TestNewS3ClientKeepsBucketPrefix(t *testing.T) {
+	cfg := &Config{BucketName: "bucket/embedded/prefix", BucketRegion: "us-east-1", BucketEndpoint: "minio.example:9000"}
+	c, err := NewS3Client(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("NewS3Client: %v", err)
+	}
+	if c.Bucket() != "bucket/embedded/prefix" {
+		t.Fatalf("Bucket() = %q, want the configured value", c.Bucket())
+	}
+	if c.bucket != "bucket" || c.bucketPrefix != "embedded/prefix" {
+		t.Fatalf("bucket split = %q/%q", c.bucket, c.bucketPrefix)
+	}
+	if c.endpoint != "https://minio.example:9000" {
+		t.Fatalf("endpoint = %q, want it normalised", c.endpoint)
+	}
+}
+
+func TestConvertValueForParquetErrors(t *testing.T) {
+	tests := []struct {
+		name string
+		oid  uint32
+		in   any
+	}{
+		{"string in bool column", oidBool, "true"},
+		{"int in bytea column", oidBytea, int64(1)},
+		{"string in int column", oidInt4, "7"},
+		{"struct in double column", oidFloat8, struct{}{}},
+		{"nan numeric", oidNumeric, pgtype.Numeric{NaN: true, Valid: true}},
+		{"string in date column", oidDate, 12},
+		{"string in time column", oidTime, "12:00"},
+		{"struct in timestamp column", oidTimestamp, struct{}{}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := convertValueForParquet(tc.in, tc.oid); err == nil {
+				t.Fatalf("expected an error converting %T for OID %d", tc.in, tc.oid)
+			}
+		})
+	}
+}
+
+func TestConvertValueForParquetScalars(t *testing.T) {
+	tests := []struct {
+		name string
+		oid  uint32
+		in   any
+		want any
+	}{
+		{"int64 stays", oidInt8, int64(3), int64(3)},
+		{"uint32 widens", oidOID, uint32(3), int64(3)},
+		{"int narrows to double", oidFloat8, int64(3), float64(3)},
+		{"numeric string", oidNumeric, "2.5", float64(2.5)},
+		{"time keeps microseconds", oidTime, pgtype.Time{Microseconds: 1000, Valid: true}, int64(1000)},
+		{"invalid time is null", oidTime, pgtype.Time{Valid: false}, nil},
+		{"timestamp without tz", oidTimestamp, pgtype.Timestamp{Time: time.UnixMilli(1700000000000), Valid: true}, int64(1700000000000)},
+		{"valid uuid", 2950, pgtype.UUID{Valid: false}, nil},
+		{"bytea string", oidBytea, "bytes", []byte("bytes")},
+		{"bool", oidBool, false, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := convertValueForParquet(tc.in, tc.oid)
+			if err != nil {
+				t.Fatalf("convertValueForParquet: %v", err)
+			}
+			if fmt.Sprint(got) != fmt.Sprint(tc.want) {
+				t.Fatalf("got %#v, want %#v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestToUTF8Variants(t *testing.T) {
+	ts := time.Date(2026, 12, 5, 1, 2, 3, 0, time.UTC)
+	tests := []struct {
+		in   any
+		want string
+	}{
+		{"text", "text"},
+		{[]byte("raw"), "raw"},
+		{true, "true"},
+		{int64(-3), "-3"},
+		{int32(-3), "-3"},
+		{int16(-3), "-3"},
+		{-3, "-3"},
+		{float32(1.5), "1.5"},
+		{float64(1.5), "1.5"},
+		{ts, ts.Format(time.RFC3339Nano)},
+		{[16]byte{0}, "00000000-0000-0000-0000-000000000000"},
+	}
+	for _, tc := range tests {
+		got, err := toUTF8(tc.in)
+		if err != nil {
+			t.Fatalf("toUTF8(%T): %v", tc.in, err)
+		}
+		var asString string
+		switch v := got.(type) {
+		case string:
+			asString = v
+		case []byte:
+			asString = string(v)
+		default:
+			t.Fatalf("toUTF8(%T) returned %T", tc.in, got)
+		}
+		if asString != tc.want {
+			t.Fatalf("toUTF8(%T) = %q, want %q", tc.in, asString, tc.want)
+		}
+	}
+	if _, err := toUTF8(func() {}); err == nil {
+		t.Fatal("expected an error for a non-serialisable value")
+	}
+}
+
+// TestS3Integration exercises the real S3 client - endpoint handling, the multipart uploader
+// and the object layout - against an object store that is actually running. It is opt-in
+// because `make test` has to pass on a machine with nothing listening on :4566, and it is a
+// failure rather than a skip once FLOORIST_INTEGRATION=1: a test that silently skips itself
+// in CI reports success for a check nobody performed.
+//
+// Run it with, for example:
+//
+//	docker run --rm -p 4566:4566 localstack/localstack:4
+//	FLOORIST_INTEGRATION=1 go test ./internal/exporter/ -run TestS3Integration -v
+func TestS3Integration(t *testing.T) {
+	if os.Getenv("FLOORIST_INTEGRATION") != "1" {
+		t.Skip("set FLOORIST_INTEGRATION=1 (and FLOORIST_S3_ENDPOINT) to run against a real object store")
+	}
+
+	endpoint := os.Getenv("FLOORIST_S3_ENDPOINT")
+	if endpoint == "" {
+		endpoint = "http://127.0.0.1:4566"
+	}
+	ctx := context.Background()
+	bucket := fmt.Sprintf("floorist-integration-%d", time.Now().UnixNano())
+
+	cfg := &Config{
+		BucketName:      bucket,
+		BucketRegion:    "us-east-1",
+		BucketEndpoint:  endpoint,
+		BucketAccessKey: "integration",
+		BucketSecretKey: "integration",
+	}
+
+	// A raw client with the same transport settings as NewS3Client, used only to create the
+	// bucket and to read the object back: the exporter itself deliberately cannot create
+	// buckets.
+	awsCfg, err := config.LoadDefaultConfig(ctx,
+		config.WithRegion(cfg.BucketRegion),
+		config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(
+			cfg.BucketAccessKey, cfg.BucketSecretKey, "")))
+	if err != nil {
+		t.Fatalf("aws config: %v", err)
+	}
+	raw := s3.NewFromConfig(awsCfg, func(o *s3.Options) {
+		o.BaseEndpoint = aws.String(endpoint)
+		o.UsePathStyle = true
+	})
+	if _, err := raw.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String(bucket)}); err != nil {
+		t.Fatalf("create bucket %s: %v", bucket, err)
+	}
+	t.Cleanup(func() {
+		for {
+			out, err := raw.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: aws.String(bucket)})
+			if err != nil {
+				t.Logf("cleanup: list: %v", err)
+				return
+			}
+			if len(out.Contents) == 0 {
+				break
+			}
+			ids := make([]types.ObjectIdentifier, 0, len(out.Contents))
+			for _, o := range out.Contents {
+				ids = append(ids, types.ObjectIdentifier{Key: o.Key})
+			}
+			if _, err := raw.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+				Bucket: aws.String(bucket),
+				Delete: &types.Delete{Objects: ids},
+			}); err != nil {
+				t.Logf("cleanup: delete objects: %v", err)
+				return
+			}
+		}
+		if _, err := raw.DeleteBucket(ctx, &s3.DeleteBucketInput{Bucket: aws.String(bucket)}); err != nil {
+			t.Logf("cleanup: delete bucket: %v", err)
+		}
+	})
+
+	client, err := NewS3Client(ctx, cfg)
+	if err != nil {
+		t.Fatalf("NewS3Client: %v", err)
+	}
+	if err := client.Verify(ctx); err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+
+	// The endpoint and bucket are configured, so the upload has to reach the store.
+	rows := [][]any{{int64(1), "first"}, {int64(2), "second"}}
+	fields := []FieldDesc{
+		{Name: "id", DataTypeOID: oidInt8},
+		{Name: "label", DataTypeOID: 25},
+	}
+	if err := client.StreamParquet(ctx, "s3://"+bucket+"/insights/integration/p",
+		fields, &sliceIterator{rows: rows}, nil); err != nil {
+		t.Fatalf("StreamParquet: %v", err)
+	}
+
+	listed, err := raw.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+		Bucket: aws.String(bucket), Prefix: aws.String("insights/integration/p/"),
+	})
+	if err != nil {
+		t.Fatalf("list objects: %v", err)
+	}
+	if len(listed.Contents) != 1 {
+		t.Fatalf("found %d objects, want 1", len(listed.Contents))
+	}
+	key := aws.ToString(listed.Contents[0].Key)
+	if !strings.HasSuffix(key, parquetFileSuffix) {
+		t.Fatalf("object key %q does not end in %q", key, parquetFileSuffix)
+	}
+
+	obj, err := raw.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)})
+	if err != nil {
+		t.Fatalf("get object: %v", err)
+	}
+	body, err := io.ReadAll(obj.Body)
+	if err != nil {
+		t.Fatalf("read object: %v", err)
+	}
+	_ = obj.Body.Close()
+	_, got := readParquet(t, body)
+	if len(got) != len(rows) {
+		t.Fatalf("read back %d rows, want %d", len(got), len(rows))
+	}
+	// goparquet returns BYTE_ARRAY columns as []byte, the same way the unit tests read them.
+	if label, _ := got[1]["label"].([]byte); string(label) != "second" {
+		t.Fatalf("second row label = %v, want second", got[1]["label"])
+	}
+
+	// An empty result set is published as a zero-byte marker so that consumers see the
+	// partition instead of an absent prefix.
+	if err := client.PutEmptyMarker(ctx, "s3://"+bucket+"/insights/integration/p"); err != nil {
+		t.Fatalf("PutEmptyMarker: %v", err)
+	}
+	markerKey := "insights/integration/p/"
+	marker, err := raw.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(bucket), Key: aws.String(markerKey)})
+	if err != nil {
+		t.Fatalf("head marker: %v", err)
+	}
+	if marker.ContentLength == nil || *marker.ContentLength != 0 {
+		t.Fatalf("marker size = %v, want 0", marker.ContentLength)
+	}
 }
