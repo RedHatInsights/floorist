@@ -126,7 +126,12 @@ func main() {
 		WebhookServer:          webhookServer,
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,
-		LeaderElectionID:       "floorist-operator",
+		// The lease name matches the ansible operator's --leader-election-id, and leases are
+		// namespaced, so coexistence depends on the deployment namespace: running both
+		// operators in one namespace makes them fight over the same CronJobs and only one of
+		// them wins the lease. Retire the ansible operator (or deploy this one into
+		// floorist-operator-system, the namespace it used) before enabling leader election.
+		LeaderElectionID: "floorist-operator",
 		// LeaderElectionReleaseOnCancel defines if the leader should step down voluntarily
 		// when the Manager ends. This requires the binary to immediately end when the
 		// Manager is stopped, otherwise, this setting is unsafe. Setting this significantly
@@ -145,8 +150,9 @@ func main() {
 	}
 
 	if err = (&controller.FloorPlanReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
+		Client:   mgr.GetClient(),
+		Scheme:   mgr.GetScheme(),
+		Recorder: mgr.GetEventRecorderFor("floorplan-controller"),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "FloorPlan")
 		os.Exit(1)

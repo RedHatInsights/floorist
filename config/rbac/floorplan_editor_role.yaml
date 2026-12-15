@@ -5,6 +5,11 @@ metadata:
   labels:
     app.kubernetes.io/name: floorist
     app.kubernetes.io/managed-by: kustomize
+    # Aggregation labels: without them a user holding cluster edit, or a member of
+    # dedicated-admins, loses FloorPlan access as soon as the ansible operator's roles are
+    # removed. The ClusterRole itself is prefixed by the kustomize namePrefix (floorist-).
+    rbac.authorization.k8s.io/aggregate-to-edit: "true"
+    managed.openshift.io/aggregate-to-dedicated-admins: cluster
   name: floorplan-editor-role
 rules:
 - apiGroups:
