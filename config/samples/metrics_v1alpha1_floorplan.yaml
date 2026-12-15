@@ -6,4 +6,23 @@ metadata:
     app.kubernetes.io/managed-by: kustomize
   name: floorplan-sample
 spec:
-  # TODO(user): Add fields here
+  # Secret holding db.host, db.user, db.password and db.name.
+  database:
+    secretName: floorplan-sample-db
+  # Secret holding bucket, aws_region, endpoint, aws_access_key_id and aws_secret_access_key.
+  objectStore:
+    secretName: floorplan-sample-store
+  queries:
+    - prefix: insights/example/table
+      query: |
+        SELECT org_id, id, name, created_at
+        FROM public.example
+        WHERE org_id IS NOT NULL
+      chunksize: 100000
+  # Omit to keep the defaults: requests 50m/250Mi, limits 100m/500Mi. Individual keys can be
+  # overridden; the others keep their default.
+  resources:
+    limits:
+      memory: 1Gi
+  suspend: false
+  logLevel: INFO

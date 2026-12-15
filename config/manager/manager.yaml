@@ -62,14 +62,19 @@ spec:
         - /manager
         args:
           - --leader-elect
+          # Health probes on :8081, metrics on :8443 with authn/authz (the metrics Service in
+          # config/default and the metrics-auth RoleBinding in config/rbac depend on the port).
           - --health-probe-bind-address=:8081
+          - --metrics-bind-address=:8443
         image: controller:latest
         name: manager
         env:
+        # The image the dump Jobs run. kustomize replaces this value with the manager's own
+        # image (config/manager/kustomization.yaml), so one release tag drives both binaries.
+        # A tag in the image reference wins over FLOORIST_IMAGE_TAG, so the pair is not set
+        # here on purpose: two env vars let a kustomize replacement rewrite the wrong one.
         - name: FLOORIST_IMAGE
           value: controller:latest
-        - name: FLOORIST_IMAGE_TAG
-          value: latest
         securityContext:
           allowPrivilegeEscalation: false
           capabilities:
