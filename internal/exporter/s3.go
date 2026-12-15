@@ -375,7 +375,7 @@ func parquetSchemaFromFields(fields []FieldDesc) (*parquetschema.SchemaDefinitio
 			Name:           "floorist",
 			RepetitionType: parquet.FieldRepetitionTypePtr(parquet.FieldRepetitionType_REQUIRED),
 			//nolint:gosec // len(children) is guarded above; gosec cannot follow the guard.
-			NumChildren: ptr(int32(len(children))),
+			NumChildren: new(int32(len(children))),
 		},
 		Children: children,
 	}
@@ -458,8 +458,6 @@ const (
 	oidTimestamptz = 1184
 	oidNumeric     = 1700
 )
-
-func ptr[T any](v T) *T { return &v }
 
 // convertValueForParquet converts a pgx-decoded value into the Go type the parquet column
 // store expects for the given PostgreSQL type OID.

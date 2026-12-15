@@ -6,9 +6,13 @@ on:
   push:
     branches:
       - master
+permissions:
+  contents: read
 jobs:
   validate:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: suzuki-shunsuke/github-action-renovate-config-validator@v2.5.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      # Pinned to a commit like every other action in this repository; the tag is in the comment
+      # so renovate can still propose updates.
+      - uses: suzuki-shunsuke/github-action-renovate-config-validator@89087dfe3e0d7084e7332d1a91cf49e53eee0233 # v2.5.0

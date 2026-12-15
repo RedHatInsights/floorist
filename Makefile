@@ -84,9 +84,7 @@ kind-delete: ## Delete the kind cluster used by test-e2e.
 .PHONY: test-e2e
 test-e2e: docker-build ## Run the e2e suite against $(KIND_CLUSTER).
 	kind load docker-image $(IMG) --name $(KIND_CLUSTER)
-	FLOORIST_E2E_IMG=$(IMG) \
-		KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" \
-		go test ./test/e2e/ -count=1 -v -ginkgo.v
+	FLOORIST_E2E_IMG=$(IMG) go test ./test/e2e/ -count=1 -v -ginkgo.v
 
 # test-integration needs an object store that is actually running; `make test` must not.
 # FLOORIST_S3_ENDPOINT defaults to localstack on :4566 (see docs/spec/TEST_MATRIX.md).

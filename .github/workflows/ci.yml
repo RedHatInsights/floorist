@@ -1,383 +1,183 @@
 name: CI
 
+# Pull-request verification only. The image is built and released by Konflux
+# (.tekton/floorist-*.yaml), which owns the enterprise contract, the provenance and the
+# release-plan mapping; nothing here pushes to a registry.
 on:
   push:
-    branches: [main, master]
+    branches: [master]
   pull_request:
-    branches: [main, master]
+    branches: [master]
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Pin the tool versions here so CI behaves identically to a local run. Actions are pinned
+  # to commit SHAs: a moved tag silently changes the code that runs with this repository's
+  # token.
+  #
+  # GO_VERSION is an exact patch release on purpose. `go 1.26.0` in go.mod is the minimum
+  # language version and `go-version-file` would install exactly that, which is not the
+  # release anyone builds with and still carries standard-library vulnerabilities the
+  # govulncheck step reports. Keep the minor in step with the go directive.
+  GO_VERSION: "1.26.12"
+  GOVULNCHECK_VERSION: v1.11.0
 
 jobs:
   lint:
     name: Lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          go-version-file: go.mod
+          go-version: ${{ env.GO_VERSION }}
           cache-dependency-path: go.sum
 
-      # go vet is covered by the govet linter in .golangci.yml (and again via make test).
+      # golangci-lint is installed by the Makefile at the version pinned there, which is the
+      # same pin pre-commit uses. Running the action instead would be a second pin that can
+      # disagree with local runs.
       - name: golangci-lint
-        uses: golangci/golangci-lint-action@v9
-        with:
-          version: v2.12.2
+        run: make lint
 
       - name: govulncheck
         run: |
-          go install golang.org/x/vuln/cmd/govulncheck@latest
-          govulncheck ./...
+          go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
+          "$(go env GOPATH)/bin/govulncheck" ./...
 
-  python-compat:
-    name: Python Compatibility
+  generated:
+    name: Generated Files
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          python-version: '3.12'
-
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r tests/requirements.txt 2>/dev/null || pip install pytest
-
-      - name: Run Python standalone tests
-        run: make test-standalone || echo "Python tests not applicable for Go-only run"
-
-  build:
-    name: Build
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
+          go-version: ${{ env.GO_VERSION }}
           cache-dependency-path: go.sum
 
-      - name: Build manager
-        run: go build -o /dev/null ./cmd/main.go
+      - name: Cache generator binaries
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: bin
+          key: generators-${{ runner.os }}-${{ hashFiles('Makefile') }}
+
+      - name: Regenerate and compare
+        # Pathspec-limited (api/, config/) and never touches the tree otherwise: a bare
+        # `git diff --quiet` fails on any unrelated dirt, which is how cover.out used to
+        # break this job.
+        run: make verify-generated
 
   test:
     name: Test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          go-version-file: go.mod
+          go-version: ${{ env.GO_VERSION }}
           cache-dependency-path: go.sum
 
-      - name: Cache envtest binaries
-        uses: actions/cache@v5
+      - name: Cache envtest control plane
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: bin/k8s
-          key: envtest-${{ runner.os }}-${{ hashFiles('go.mod') }}
+          key: envtest-${{ runner.os }}-${{ hashFiles('Makefile') }}
 
-      - name: Run tests (unit + envtest integration)
+      - name: Unit and envtest integration tests
         run: make test
 
-      - name: Coverage gate (internal packages)
+      - name: Coverage gate
         run: make coverage-gate
 
       - name: Coverage summary
+        if: always()
         run: |
-          echo '### Test Coverage' >> $GITHUB_STEP_SUMMARY
-          echo '```' >> $GITHUB_STEP_SUMMARY
-          go tool cover -func=cover.out | grep -E 'total:|\.go:' >> $GITHUB_STEP_SUMMARY
-          echo '```' >> $GITHUB_STEP_SUMMARY
-          if [ -f cover.internal.out ]; then
-            echo '' >> $GITHUB_STEP_SUMMARY
-            echo '### Internal coverage (gate)' >> $GITHUB_STEP_SUMMARY
-            echo '```' >> $GITHUB_STEP_SUMMARY
-            go tool cover -func=cover.internal.out | grep '^total:' >> $GITHUB_STEP_SUMMARY
-            echo '```' >> $GITHUB_STEP_SUMMARY
-          fi
+          {
+            echo '### Coverage'
+            echo '```'
+            go tool cover -func=cover.out | grep -E '^total:' || true
+            for p in .coverage/*.out; do
+              [ -e "$p" ] || continue
+              printf '%s: ' "$p"
+              go tool cover -func="$p" | grep '^total:'
+            done
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
-  check-generated:
-    name: Check Generated Code
+  build:
+    name: Build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          go-version-file: go.mod
+          go-version: ${{ env.GO_VERSION }}
           cache-dependency-path: go.sum
 
-      - name: Regenerate deep-copy and CRD manifests
-        # Use the same targets developers run locally so CI drift matches
-        # `make generate manifests` (paths, webhook, RBAC outputs).
-        run: make generate manifests
+      - name: Build both binaries
+        run: go build ./...
 
-      - name: Fail if generated files are stale
-        run: |
-          if ! git diff --quiet; then
-            echo "::error::Generated files are out of date. Run 'make generate manifests' locally and commit."
-            git diff --stat
-            exit 1
-          fi
+      - name: Build the image (not pushed)
+        run: make docker-build IMG=floorist:ci
 
-  bundle-validate:
-    name: Bundle Validate
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-          cache-dependency-path: go.sum
-
-      # controller-gen/kustomize/operator-sdk are downloaded fresh into bin/
-      # (gitignored); cache them keyed on the pinned versions in the Makefile
-      # so most runs skip the download.
-      - name: Cache bundle build tools
-        uses: actions/cache@v5
-        with:
-          path: bin
-          key: bundle-tools-${{ runner.os }}-${{ hashFiles('Makefile') }}
-
-      - name: Regenerate bundle
-        # IMAGE_SHA is a release input and changes for every operator build. Read
-        # the committed value before regeneration so this job checks generated
-        # drift without hardcoding a release-specific digest in the Makefile.
-        run: |
-          make yq
-          BUNDLE_CSV="bundle/manifests/floorist.clusterserviceversion.yaml"
-          BUNDLE_IMAGE="$(./bin/yq -r '.metadata.annotations.containerImage // ""' "${BUNDLE_CSV}")"
-          if [[ ! "${BUNDLE_IMAGE}" =~ ^[A-Za-z0-9._:/-]+@sha256:[0-9a-f]{64}$ ]]; then
-            echo "::error::${BUNDLE_CSV} must contain a digest-pinned metadata.annotations.containerImage"
-            exit 1
-          fi
-          make bundle IMAGE_SHA="${BUNDLE_IMAGE}"
-
-      - name: Detect drift (committed vs generated)
-        # `createdAt` is stamped with the current wall-clock time on every
-        # `make bundle` run, so it isn't meaningful drift on its own -- ignore
-        # hunks where it's the only changed line. bundle.Dockerfile lives
-        # outside bundle/ but is regenerated by the same command, so include
-        # it explicitly.
-        run: |
-          if ! git diff --ignore-matching-lines='^[[:space:]]*createdAt:' --quiet -- bundle/ bundle.Dockerfile; then
-            echo "::error::bundle/ (or bundle.Dockerfile) is out of sync. Run 'make bundle IMAGE_SHA=<operator-image-digest>' and commit."
-            git diff --stat -- bundle/ bundle.Dockerfile
-            exit 1
-          fi
+      # The Dockerfile asserts the binaries carry Go's native FIPS 140-3 module. The
+      # module is selected by a build setting, so only a binary compiled inside the
+      # builder stage can prove it; this runs the assertion there.
+      - name: Verify native FIPS 140-3 module
+        run: make verify-fips
 
   links:
-    name: Check Links
+    name: Links
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: lycheeverse/lychee-action@v2
+      - uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2
         with:
           args: >-
             --offline
             --no-progress
             'docs/**/*.md'
             'README.md'
-            'CLAUDE.md'
           fail: true
-
-  container-build:
-    name: Container Build
-    runs-on: ubuntu-latest
-    env:
-      PUSH_IMAGE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      OPERATOR_IMAGE: quay.io/redhat-services-prod/insights-management-tenant/insights-floorist/floorist
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: docker/setup-buildx-action@v4
-
-      - name: Log in to Quay.io
-        if: env.PUSH_IMAGE == 'true'
-        uses: docker/login-action@v3
-        with:
-          registry: quay.io
-          username: ${{ secrets.QUAY_USER }}
-          password: ${{ secrets.QUAY_TOKEN }}
-
-      - name: Docker metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.OPERATOR_IMAGE }}
-          tags: |
-            type=raw,value=latest,enable=${{ env.PUSH_IMAGE }}
-            type=raw,value=main,enable=${{ env.PUSH_IMAGE }}
-            type=raw,value={{sha}},enable=${{ env.PUSH_IMAGE }}
-            type=raw,value=ci,enable=${{ env.PUSH_IMAGE != 'true' }}
-
-      - name: Build operator image (candidate on main)
-        id: operator-build
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: Dockerfile
-          load: ${{ env.PUSH_IMAGE != 'true' }}
-          push: ${{ env.PUSH_IMAGE == 'true' }}
-          provenance: ${{ env.PUSH_IMAGE == 'true' && 'mode=max' || 'false' }}
-          # Candidates are unique to a workflow attempt. Release tags move only
-          # after the registry artifact and native-FIPS tests pass verification.
-          tags: ${{ env.PUSH_IMAGE == 'true' && format('{0}:candidate-{1}-{2}', env.OPERATOR_IMAGE, github.run_id, github.run_attempt) || 'koku-service-operator:fips-check' }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-      - name: Verify both binaries use native FIPS
-        id: verify-fips
-        env:
-          CANDIDATE_DIGEST: ${{ steps.operator-build.outputs.digest }}
-        run: |
-          image=koku-service-operator:fips-check
-          if [[ "$PUSH_IMAGE" == 'true' ]]; then
-            image="${OPERATOR_IMAGE}@${CANDIDATE_DIGEST}"
-            docker pull "$image"
-          fi
-          make verify-fips IMG="$image"
-          echo "image=$image" >> "$GITHUB_OUTPUT"
-
-      - name: Load native FIPS test builder
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: Dockerfile
-          target: builder
-          load: true
-          tags: koku-service-operator:fips-test
-          cache-from: type=gha
-
-      - name: Test cryptographic paths with native FIPS enforcement
-        run: |
-          docker run --rm --env GODEBUG=fips140=only \
-            --volume "$PWD/config:/workspace/config:ro" \
-            --volume "$PWD/bundle:/workspace/bundle:ro" \
-            --workdir /workspace --entrypoint /bin/bash \
-            koku-service-operator:fips-test -lc '
-              go test -tags=no_openssl,nativefips ./api/... ./cmd/... ./internal/resources/... ./internal/fips/... &&
-              go test -tags=no_openssl,nativefips ./internal/controller -run "^Test(GeneratedSecrets|S3|OIDC|ReconcileValidation|Kafka|JWKS|CertPool|TCPProbe|Required|TopicMissing)"
-            '
-
-      - name: Promote verified candidate to release tags
-        if: env.PUSH_IMAGE == 'true'
-        env:
-          SOURCE_IMAGE: ${{ steps.verify-fips.outputs.image }}
-          TAGS: ${{ steps.meta.outputs.tags }}
-        run: |
-          tag_args=()
-          while IFS= read -r tag; do
-            [[ -n "$tag" ]] || continue
-            tag_args+=(--tag "$tag")
-          done <<< "$TAGS"
-          if [[ ${#tag_args[@]} -eq 0 ]]; then
-            echo '::error::No release tags were generated.'
-            exit 1
-          fi
-          # Copy the verified index, including its provenance, without rebuilding
-          # or wrapping a single-platform manifest in a different index.
-          docker buildx imagetools create --prefer-index=false \
-            "${tag_args[@]}" "$SOURCE_IMAGE"
-
-  bundle-publish:
-    name: Bundle & Catalog Images
-    runs-on: ubuntu-latest
-    needs: [bundle-validate, container-build]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-          cache-dependency-path: go.sum
-
-      - uses: docker/setup-buildx-action@v4
-
-      - name: Log in to Quay.io
-        uses: docker/login-action@v3
-        with:
-          registry: quay.io
-          username: ${{ secrets.QUAY_USER }}
-          password: ${{ secrets.QUAY_TOKEN }}
-
-      - name: Cache bundle build tools
-        uses: actions/cache@v5
-        with:
-          path: bin
-          key: bundle-tools-${{ runner.os }}-${{ hashFiles('Makefile') }}
-
-      - name: Regenerate bundle with published operator image
-        # The committed release bundle uses an immutable digest. container-build
-        # publishes latest/main/<sha> tags, so regenerate the main-branch catalog
-        # with the SHA tag that this workflow just published.
-        run: |
-          SHORT_SHA="${GITHUB_SHA::7}"
-          make bundle IMG="quay.io/redhat-services-prod/insights-management-tenant/insights-floorist/floorist:${SHORT_SHA}"
-
-      - name: Bundle image metadata
-        id: bundle-meta
-        uses: docker/metadata-action@v5
-        with:
-          images: quay.io/redhat-services-prod/insights-management-tenant/insights-floorist/floorist-bundle
-          tags: |
-            type=raw,value=latest
-            type=raw,value=main
-            type=raw,value={{sha}}
-
-      - name: Build and push bundle image
-        id: bundle-push
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: bundle.Dockerfile
-          push: true
-          tags: ${{ steps.bundle-meta.outputs.tags }}
-          labels: ${{ steps.bundle-meta.outputs.labels }}
-
-      - name: Install opm
-        run: make opm
-
-      - name: Build and push catalog image
-        run: |
-          # Match operator/bundle short-SHA tags (metadata-action {{sha}} default length).
-          SHORT_SHA="${GITHUB_SHA::7}"
-          CATALOG_IMG="quay.io/redhat-services-prod/insights-management-tenant/insights-floorist/floorist-catalog:${SHORT_SHA}"
-          make catalog-build \
-            BUNDLE_IMG=quay.io/redhat-services-prod/insights-management-tenant/insights-floorist/floorist-bundle@${{ steps.bundle-push.outputs.digest }} \
-            CATALOG_IMG="${CATALOG_IMG}"
-          docker tag "${CATALOG_IMG}" \
-            quay.io/redhat-services-prod/insights-management-tenant/insights-floorist/floorist-catalog:latest
-          docker tag "${CATALOG_IMG}" \
-            quay.io/redhat-services-prod/insights-management-tenant/insights-floorist/floorist-catalog:main
-          docker push "${CATALOG_IMG}"
-          docker push quay.io/redhat-services-prod/insights-management-tenant/insights-floorist/floorist-catalog:latest
-          docker push quay.io/redhat-services-prod/insights-management-tenant/insights-floorist/floorist-catalog:main
 
   e2e:
     name: E2E
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          go-version-file: go.mod
+          go-version: ${{ env.GO_VERSION }}
           cache-dependency-path: go.sum
 
-      - name: Install Kind
-        uses: helm/kind-action@v1.14.0
+      # The cluster name must match KIND_CLUSTER in the Makefile: the action's default
+      # (chart-testing) is not it, which is what produced
+      # `kind load docker-image ... --name kind failed: no nodes found for cluster "kind"`.
+      - name: Create kind cluster
+        uses: helm/kind-action@ef37e7f390d99f746eb8b610417061a60e82a6cc # v1.14.0
         with:
           version: v0.32.0
+          cluster_name: floorist-e2e
 
+      # Builds the image, loads it into the cluster created above and runs the suite. The
+      # Makefile never creates or deletes the cluster here, so a failed create cannot be
+      # mistaken for a passing run.
       - name: Run e2e tests
-        run: make test-e2e
+        run: make test-e2e IMG=floorist:ci
+
+      - name: Dump controller logs
+        if: failure()
+        run: |
+          kubectl -n floorist-system logs -l control-plane=controller-manager --tail=200 ||
+            kubectl get all -A

@@ -1,4 +1,4 @@
-FROM mcr.microsoft.com/devcontainers/go:1.25-bookworm
+FROM mcr.microsoft.com/devcontainers/go:1.26-bookworm
 
 # libpq is not needed by the Go code (pgx is pure Go) but psql is: it is the fastest way to
 # inspect the database a dump reads from.
