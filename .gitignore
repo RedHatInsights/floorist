@@ -149,3 +149,12 @@ pyvenv.cfg
 pip-selfcheck.json
 
 # End of https://www.toptal.com/developers/gitignore/api/venv
+
+# Go build and test output
+/bin/
+/dist/
+cover.out
+coverage.txt
+/.coverage/
+*.test
+*.prof

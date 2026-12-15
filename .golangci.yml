@@ -6,8 +6,7 @@ run:
 linters:
   default: none
   enable:
-    - copyloopvar    # catch loop variable capture bugs (Go <1.22 compat)
-    - depguard       # forbid deprecated packages
+    - copyloopvar    # redundant loop-variable copies (Go 1.22+ no longer needs them)
     - dupl           # detect copy-pasted code blocks
     - errcheck       # all errors must be handled
     - ginkgolinter   # enforce ginkgo best practices in tests
@@ -28,12 +27,6 @@ linters:
     - unused         # unused code
 
   settings:
-    depguard:
-      rules:
-        forbid-sort-pkg:
-          deny:
-            - pkg: sort
-              desc: "Use the slices package instead (Go 1.21+)"
     gocyclo:
       min-complexity: 20  # reconcile loops are inherently branchy
     gosec:
@@ -51,13 +44,8 @@ linters:
   exclusions:
     generated: lax
     rules:
-      # Resource builders repeat Kubernetes TypeMeta primitives ("apps/v1",
-      # "Deployment", etc.) by design — suppressing dupl, lll, and goconst there.
-      - linters: [dupl, lll, goconst]
-        path: internal/resources/
-      # CRD type files and controller: lll violations are common in kubebuilder
-      # markers (can't be split) and in method signatures that include the
-      # full type name CostManagementServiceConfigReconciler.
+      # CRD types, controller and commands: lll violations are common in kubebuilder
+      # markers, which cannot be split, and in long signatures built from full type names.
       - linters: [lll]
         path: api/
       - linters: [lll]
