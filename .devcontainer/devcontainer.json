@@ -1,5 +1,5 @@
 {
-  "name": "Floorist Go (k3d+envtest)",
+  "name": "Floorist Go (kind+envtest)",
   "build": {
     "dockerfile": "Dockerfile",
     "context": "."
@@ -18,8 +18,8 @@
   },
   "postCreateCommand": "bash .devcontainer/setup.sh",
   "forwardPorts": [
-    8000,
-    9443
+    8081,
+    8443
   ],
   "customizations": {
     "vscode": {
