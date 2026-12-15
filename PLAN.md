@@ -5,7 +5,7 @@
 > Follow-up repo: `floorist-operator` fork will be done separately — this doc covers both images in one UBI build.
 
 ## Goal
-Drop-in replace `ansible.sdk.operatorframework.io/v1` + Python exporter — same CRD `metrics.console.redhat.com/v1alpha1` `FloorPlan` (no migration) with one super-tiny `ubi9/go-toolset:1.26 → ubi9/ubi-micro:9.8` (~30 MB) image with 2 Go binaries `operator`+`exporter` — zero Python, drop-in CRD compat (`CGO_ENABLED=0`, `GOFIPS140=v1.0.0`, `tags=no_openssl` as in `koku-service-operator/Dockerfile:12`).
+Drop-in replace `ansible.sdk.operatorframework.io/v1` + Python exporter — same CRD `metrics.console.redhat.com/v1alpha1` `FloorPlan` (no migration) with one `ubi9/go-toolset:1.26 → ubi9/ubi-micro:9.8` image (123 MB measured: a 51 MB `manager`, a 16 MB `exporter` and the ubi-micro base) carrying 2 Go binaries `/manager`+`/exporter` — zero Python, drop-in CRD compat (`CGO_ENABLED=0`, `GOFIPS140=v1.0.0`, `tags=no_openssl` as in `koku-service-operator/Dockerfile:12`).
 
 ## Phases
 

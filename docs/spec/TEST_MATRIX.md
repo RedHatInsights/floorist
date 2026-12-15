@@ -46,14 +46,21 @@
 | lint `yamllint` + `ansible-lint` | ✅ |
 | No unit for O2 allocator, O6 image, F7 suspend | ❌ gap |
 
-## koku-metrics-operator harness to reuse (relevant)
-- `Makefile`: `fmt`/`vet`/`lint: pre-commit`/`test: envtest KUBEBUILDER_ASSETS go test ./... -coverprofile cover.out`/`test-qemu`/`verify-manifests`
-- `hack/boilerplate.go.txt`, `hack/verify-manifests.sh`, `hack/setup-envtest.sh`
-- `.pre-commit-config.yaml`: `golangci-lint v2.8.0`
-- `.github/workflows/ci.yaml`: `validate-pr` (golangci-lint + verify-manifests), `unit-tests` (cover artifact), `unit-tests-qemu` (arm64/ppc64le), `coverage` (codecov)
-- `internal/controller/suite_test.go` + `suite_data_test.go` Ginkgo/Gomega envtest + `test_files/` golden manifests
+## Current state of the Go test suite
 
-## Start branch setup here
-- Worktree: `~/Projects/floorist-research/floorist-go-plan` `chore/lint-and-test-scaffold` (from `b4f0e9d`)
-- TODO copy: `.pre-commit-config.yaml`, `hack/`, `Makefile` lint/test targets, `.github/workflows/ci.yaml`, `go.mod` controller-runtime/ginkgo/gomega/pgx/parquet-go
+Unit and envtest tests run through `make test` (`go test -race -count=1 ./...` excluding e2e);
+`make coverage-gate` enforces per-package floors for `internal/exporter` and
+`internal/controller`. The e2e suite (`test/e2e`) deploys the real image into a kind cluster and
+is run by `make test-e2e`.
+
+One test is opt-in because it needs an object store: `TestS3Integration` in
+`internal/exporter/exporter_test.go`. Run it with
+
+```bash
+docker run --rm -p 4566:4566 -e SERVICES=s3 localstack/localstack:4 &
+FLOORIST_INTEGRATION=1 make test-integration   # FLOORIST_S3_ENDPOINT defaults to :4566
+```
+
+It covers what the fake client cannot: endpoint normalisation, path-style addressing, the
+multipart uploader, the object layout on the server and the zero-byte empty-result marker.
 
