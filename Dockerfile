@@ -1,6 +1,6 @@
 # Builds both binaries of the FloorPlan operator into a single image: the controller
 # manager (/manager) and the dump exporter (/exporter).
-FROM registry.access.redhat.com/ubi9/go-toolset:1.26 AS builder
+FROM registry.access.redhat.com/ubi10/go-toolset:1.26 AS builder
 ARG TARGETOS=linux
 ARG TARGETARCH
 USER 0
@@ -20,7 +20,7 @@ RUN GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -a -tags no_openssl \
 RUN GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -a -tags no_openssl \
       -trimpath -ldflags="-s -w" -o /tmp/exporter ./cmd/exporter
 
-FROM registry.access.redhat.com/ubi9/ubi-micro:9.8
+FROM registry.access.redhat.com/ubi10/ubi-micro:10.3
 COPY --from=builder /tmp/manager /manager
 COPY --from=builder /tmp/exporter /exporter
 USER 65532:65532

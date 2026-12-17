@@ -5,7 +5,7 @@
 > Follow-up repo: `floorist-operator` fork will be done separately — this doc covers both images in one UBI build.
 
 ## Goal
-Drop-in replace `ansible.sdk.operatorframework.io/v1` + Python exporter — same CRD `metrics.console.redhat.com/v1alpha1` `FloorPlan` (no migration) with one `ubi9/go-toolset:1.26 → ubi9/ubi-micro:9.8` image (123 MB measured: a 51 MB `manager`, a 16 MB `exporter` and the ubi-micro base) carrying 2 Go binaries `/manager`+`/exporter` — zero Python, drop-in CRD compat (`CGO_ENABLED=0`, `GOFIPS140=v1.0.0`, `tags=no_openssl` as in `koku-service-operator/Dockerfile:12`).
+Drop-in replace `ansible.sdk.operatorframework.io/v1` + Python exporter — same CRD `metrics.console.redhat.com/v1alpha1` `FloorPlan` (no migration) with one `ubi10/go-toolset:1.26 → ubi10/ubi-micro:10.3` image (123 MB measured: a 51 MB `manager`, a 16 MB `exporter` and the ubi-micro base; 91.9 MB uncompressed rootfs vs 91.2 MB on ubi9) carrying 2 Go binaries `/manager`+`/exporter` — zero Python, drop-in CRD compat (`CGO_ENABLED=0`, `GOFIPS140=v1.0.0`, `tags=no_openssl` as in `koku-service-operator/Dockerfile:12`).
 
 ## Phases
 
@@ -23,7 +23,7 @@ Drop-in replace `ansible.sdk.operatorframework.io/v1` + Python exporter — same
   - `CreateOrUpdate CronJob floorist-{{name}}-exporter` (`main.yml:45`) — same labels `service:floorist`, annotation `ignore-check.kube-linter`, `concurrencyPolicy Forbid`, 8 `secretKeyRef` envs (`main.yml:81`), `FLOORPLAN_FILE`, `resources`, `suspend`, `volumes`, `ownerReference`
   - `Status().Update(schedule)` (`main.yml:159`)
   - Leader election `floorist-operator` `max-concurrent-reconciles=1` (`config/manager/manager.yaml:25`)
-- `Dockerfile` builder `ubi9/go-toolset` → `ubi-micro`, `make bundle`, `envtest` for allocator
+- `Dockerfile` builder `ubi10/go-toolset` → `ubi10/ubi-micro`, `make bundle`, `envtest` for allocator
 
 ### 2. Exporter in Go
 - `cmd/exporter/main.go` replaces `src/floorist/floorist.py:1` (304 lines) + `config.py:1`:

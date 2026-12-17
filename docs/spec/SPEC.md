@@ -5,7 +5,7 @@ Repos in workspace: `floorist-operator@bb9df38` `floorist@b4f0e9d` at `~/Project
 Prior doc: `INVESTIGATION.md` §1-10
 
 ## 1. Goal
-Replace obsolete `ansible.sdk.operatorframework.io/v1` operator (`ose-ansible-rhel9-operator:v4.19.0`, `ansible-operator 1.21.0`) and Python exporter (`ubi9-minimal` + 55 Py deps: `pandas 3.1.1`/`pyarrow 26`/`awswrangler 3.18`) with one UBI Go image exposing 2 binaries (`operator` + `exporter`) using `ubi9/go-toolset:1.26 → ubi9/ubi-micro:9.8` (see `koku-service-operator/Dockerfile:3`).
+Replace obsolete `ansible.sdk.operatorframework.io/v1` operator (`ose-ansible-rhel9-operator:v4.19.0`, `ansible-operator 1.21.0`) and Python exporter (`ubi9-minimal` + 55 Py deps: `pandas 3.1.1`/`pyarrow 26`/`awswrangler 3.18`) with one UBI Go image exposing 2 binaries (`operator` + `exporter`) using `ubi10/go-toolset:1.26 → ubi10/ubi-micro:10.3` (see `koku-service-operator/Dockerfile:3`).
 
 ## 2. Inventory — who uses Floorist today (from app-interface `sourcebot`)
 
@@ -58,7 +58,7 @@ Source: `floorist/src/floorist/floorist.py:1` (304 lines), `config.py:1`, `floor
 - FIPS/must-gather, `arm64`, `ubi-micro` (see §6).
 
 ## 5. Open questions
-- Keep dual image vs single image? Proposed single `ubi9/ubi-micro:9.8` with `/operator`+`/exporter` binaries (both `CGO_ENABLED=0` `tags=no_openssl` `GOFIPS140=v1.0.0` like `koku-service-operator/Dockerfile:12`).
+- Keep dual image vs single image? Proposed single `ubi10/ubi-micro:10.3` with `/operator`+`/exporter` binaries (both `CGO_ENABLED=0` `tags=no_openssl` `GOFIPS140=v1.0.0` like `koku-service-operator/Dockerfile:12`).
 - `chunksize` semantics preserved? Large `200000` workloads (compliance-hms) need streaming (`pgx` copy) not `pandas`.
 
 ## 6. Sourcebot verification (2026-12-05)
