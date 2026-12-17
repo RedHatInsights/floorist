@@ -2,7 +2,7 @@
 
 ## Floorist Python exporter (`floorist/tests/`) — AT LEAST MATCH THIS
 
-### `test_floorist.py` (integration, needs docker-compose minio+postgres)
+### `test_floorist.py` (integration, needs the PostgreSQL + MinIO stack from `tests/templates`)
 | Test | Covers | Match needed in Go |
 |------|--------|-------------------|
 | test_unset_s3_credentials (param key) | config validation AWS_* | unit `TestValidateConfig` |

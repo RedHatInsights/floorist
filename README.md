@@ -94,8 +94,23 @@ UTF-8 JSON or text. Column names are preserved verbatim.
 
 The previous Python exporter is kept in `src/` and its test suite in `tests/` as the parity
 reference; `docs/spec/` records the mapping between the two. It is no longer built, deployed or
-run in CI. To run it against a local PostgreSQL and MinIO, see `tests/docker-compose.yml` and use
-`pytest tests` from a virtualenv with `pip install -e .[test]`.
+run in CI.
+
+The suite needs a PostgreSQL and an object store, and it takes them from the same template
+Konflux's integration test deploys — `tests/templates/openshift-template.yaml` (PostgreSQL,
+MinIO, and the `floorist` bucket). Every object in it is a core Kubernetes object, so it applies
+to kind, k3d or a cluster, and `oc` is only used for client-side template rendering:
+
+    make kind-create          # once, if there is no cluster yet
+    make test-stack-up        # deploy PostgreSQL + MinIO, wait for the bucket
+    make test-stack-forward   # forward 5432 and 9000 to localhost; Ctrl-C when done
+
+    cp tests/env.yaml.example tests/env.yaml
+    python3 -m venv .venv && . .venv/bin/activate
+    pip install -e '.[test]'
+    pytest tests
+
+    make test-stack-down
 
 ## License
 

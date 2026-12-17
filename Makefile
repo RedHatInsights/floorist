@@ -87,10 +87,27 @@ test-e2e: docker-build ## Run the e2e suite against $(KIND_CLUSTER).
 	FLOORIST_E2E_IMG=$(IMG) go test ./test/e2e/ -count=1 -v -ginkgo.v
 
 # test-integration needs an object store that is actually running; `make test` must not.
-# FLOORIST_S3_ENDPOINT defaults to localstack on :4566 (see docs/spec/TEST_MATRIX.md).
+# FLOORIST_S3_ENDPOINT defaults to localstack on :4566 (see docs/spec/TEST_MATRIX.md); the
+# MinIO from `make test-stack-up` works too:
+#   FLOORIST_S3_ENDPOINT=http://127.0.0.1:9000 make test-integration
 .PHONY: test-integration
 test-integration: ## Run the opt-in integration tests (needs an S3 endpoint, localstack by default).
 	FLOORIST_INTEGRATION=1 go test -count=1 -run Integration -v ./internal/exporter/
+
+# The Python exporter's suite in tests/ needs PostgreSQL and MinIO. It takes them from the
+# template Konflux's integration test deploys, not from a compose file, so operator and
+# exporter are exercised against the same manifests in both places.
+.PHONY: test-stack-up
+test-stack-up: ## Deploy the PostgreSQL and MinIO test stack into the current cluster.
+	./scripts/test_env_local.sh up
+
+.PHONY: test-stack-forward
+test-stack-forward: ## Forward the test stack's PostgreSQL and MinIO ports to localhost.
+	./scripts/test_env_local.sh forward
+
+.PHONY: test-stack-down
+test-stack-down: ## Delete the test stack's namespace.
+	./scripts/test_env_local.sh down
 
 .PHONY: lint
 lint: golangci-lint ## Run golangci-lint linter
