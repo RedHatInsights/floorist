@@ -1,0 +1,14 @@
+# Adds namespace to all resources.
+namespace: floorist-system
+
+# Value of this field is prepended to the names of all resources, e.g. a deployment named
+# "wordpress" becomes "alices-wordpress". It must match the prefix of the namespace above.
+namePrefix: floorist-
+
+resources:
+- ../crd
+- ../rbac
+- ../manager
+# The metrics Service backs the metrics-auth RoleBinding in ../rbac: the manager serves
+# /metrics on :8443 with authentication and authorization enabled (see ../manager).
+- metrics_service.yaml

@@ -1,162 +1,183 @@
 name: CI
 
+# Pull-request verification only. The image is built and released by Konflux
+# (.tekton/floorist-*.yaml), which owns the enterprise contract, the provenance and the
+# release-plan mapping; nothing here pushes to a registry.
 on:
   push:
     branches: [master]
   pull_request:
     branches: [master]
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
-  PG_IMAGE: quay.io/sclorg/postgresql-16-c9s:c9s
-  MINIO_IMAGE: quay.io/minio/minio:RELEASE.2025-06-13T11-33-47Z
-  MC_IMAGE: quay.io/minio/mc:RELEASE.2025-05-21T01-59-54Z
+  # Pin the tool versions here so CI behaves identically to a local run. Actions are pinned
+  # to commit SHAs: a moved tag silently changes the code that runs with this repository's
+  # token.
+  #
+  # GO_VERSION is an exact patch release on purpose. `go 1.26.0` in go.mod is the minimum
+  # language version and `go-version-file` would install exactly that, which is not the
+  # release anyone builds with and still carries standard-library vulnerabilities the
+  # govulncheck step reports. Keep the minor in step with the go directive.
+  GO_VERSION: "1.26.12"
+  GOVULNCHECK_VERSION: v1.11.0
 
 jobs:
   lint:
     name: Lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - name: Run ruff format
-        id: ruff-format
-        continue-on-error: true
-        uses: astral-sh/ruff-action@v4.1.0
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          args: format --check src tests
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: go.sum
 
-      - name: Run ruff check
-        id: ruff-check
-        continue-on-error: true
-        uses: astral-sh/ruff-action@v4.1.0
-        with:
-          args: check src tests
+      # golangci-lint is installed by the Makefile at the version pinned there, which is the
+      # same pin pre-commit uses. Running the action instead would be a second pin that can
+      # disagree with local runs.
+      - name: golangci-lint
+        run: make lint
 
-      - name: Fail if either check failed
-        if: steps.ruff-format.outcome == 'failure' || steps.ruff-check.outcome == 'failure'
-        run: exit 1
+      - name: govulncheck
+        run: |
+          go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
+          "$(go env GOPATH)/bin/govulncheck" ./...
 
-  pytest:
-    name: Pytest
+  generated:
+    name: Generated Files
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - name: Restore Docker image cache
-        id: docker-cache
-        uses: actions/cache@v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          path: /tmp/docker-images
-          key: docker-images-${{ env.PG_IMAGE }}-${{ env.MINIO_IMAGE }}-${{ env.MC_IMAGE }}
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: go.sum
 
-      - name: Load cached Docker images
-        if: steps.docker-cache.outputs.cache-hit == 'true'
-        run: |
-          docker load -i /tmp/docker-images/postgresql.tar
-          docker load -i /tmp/docker-images/minio.tar
-          docker load -i /tmp/docker-images/mc.tar
-
-      - name: Pull Docker images
-        if: steps.docker-cache.outputs.cache-hit != 'true'
-        run: |
-          docker pull ${{ env.PG_IMAGE }}
-          docker pull ${{ env.MINIO_IMAGE }}
-          docker pull ${{ env.MC_IMAGE }}
-          mkdir -p /tmp/docker-images
-          docker save -o /tmp/docker-images/postgresql.tar ${{ env.PG_IMAGE }}
-          docker save -o /tmp/docker-images/minio.tar ${{ env.MINIO_IMAGE }}
-          docker save -o /tmp/docker-images/mc.tar ${{ env.MC_IMAGE }}
-
-      - name: Start PostgreSQL
-        run: |
-          docker run -d --name db -p 5432:5432 \
-            -e POSTGRES_HOST_AUTH_METHOD=trust \
-            -e POSTGRESQL_ADMIN_PASSWORD=flooristadmin \
-            -e POSTGRESQL_PASSWORD=floorist \
-            -e POSTGRESQL_USER=floorist \
-            -e POSTGRESQL_DATABASE=floorist \
-            -v ${{ github.workspace }}/tests/postgresql.conf:/opt/app-root/src/postgresql-cfg/postgresql.conf:z \
-            -v ${{ github.workspace }}/tests/pg_hba.conf:/pg_hba.conf:z \
-            -v ${{ github.workspace }}/tests/enable-extensions.sh:/opt/app-root/src/postgresql-start/enable-extensions.sh:z \
-            ${{ env.PG_IMAGE }}
-
-      - name: Start MinIO
-        run: |
-          docker run -d --name minio -p 9000:9000 \
-            -e MINIO_ROOT_USER=floorist \
-            -e MINIO_ROOT_PASSWORD=floorist \
-            ${{ env.MINIO_IMAGE }} server /data
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
+      - name: Cache generator binaries
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
-          python-version: '3.14'
-          cache: pip
-          cache-dependency-path: |
-            requirements.txt
-            tests/requirements.txt
+          path: bin
+          key: generators-${{ runner.os }}-${{ hashFiles('Makefile') }}
 
-      - name: Install dependencies
-        run: |
-          pip install -r requirements.txt -r tests/requirements.txt
-          pip install -e .
+      - name: Regenerate and compare
+        # Pathspec-limited (api/, config/) and never touches the tree otherwise: a bare
+        # `git diff --quiet` fails on any unrelated dirt, which is how cover.out used to
+        # break this job.
+        run: make verify-generated
 
-      - name: Install PostgreSQL client
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -yqq postgresql-client
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - name: Wait for PostgreSQL
-        run: |
-          for i in $(seq 1 30); do
-            pg_isready -h localhost -p 5432 -U postgres && exit 0
-            sleep 2
-          done
-          echo "PostgreSQL failed to become ready"
-          exit 1
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: go.sum
 
-      - name: Wait for MinIO
-        run: |
-          for i in $(seq 1 30); do
-            curl -sf http://localhost:9000/minio/health/live && exit 0
-            sleep 1
-          done
-          echo "MinIO failed to become ready"
-          exit 1
+      - name: Cache envtest control plane
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: bin/k8s
+          key: envtest-${{ runner.os }}-${{ hashFiles('Makefile') }}
 
-      - name: Create MinIO bucket
-        run: |
-          docker run --rm --net=host --entrypoint sh ${{ env.MC_IMAGE }} -c '
-            mc alias set myminio http://localhost:9000 floorist floorist &&
-            mc mb myminio/floorist &&
-            mc anonymous set download myminio/floorist
-          '
+      - name: Unit and envtest integration tests
+        run: make test
 
-      - name: Write test environment
-        run: |
-          cat > tests/env.yaml << 'EOF'
-          AWS_ENDPOINT: 'http://localhost:9000'
-          AWS_ACCESS_KEY_ID: 'floorist'
-          AWS_SECRET_ACCESS_KEY: 'floorist'
-          AWS_REGION: 'us-east-1'
-          AWS_BUCKET: 'floorist'
-          POSTGRES_SERVICE_HOST: 'localhost'
-          POSTGRESQL_USER: 'floorist'
-          POSTGRESQL_PASSWORD: 'floorist'
-          POSTGRESQL_DATABASE: 'floorist'
-          FLOORPLAN_FILE: 'tests/floorplan_valid.yaml'
-          EOF
+      - name: Coverage gate
+        run: make coverage-gate
 
-      - name: Run pytest
-        run: pytest -vv --junit-xml=test-results.xml
-
-      - name: Upload test results
+      - name: Coverage summary
         if: always()
-        uses: actions/upload-artifact@v7
+        run: |
+          {
+            echo '### Coverage'
+            echo '```'
+            go tool cover -func=cover.out | grep -E '^total:' || true
+            for p in .coverage/*.out; do
+              [ -e "$p" ] || continue
+              printf '%s: ' "$p"
+              go tool cover -func="$p" | grep '^total:'
+            done
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          name: test-results
-          path: test-results.xml
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: go.sum
+
+      - name: Build both binaries
+        run: go build ./...
+
+      - name: Build the image (not pushed)
+        run: make docker-build IMG=floorist:ci
+
+      # The Dockerfile asserts the binaries carry Go's native FIPS 140-3 module. The
+      # module is selected by a build setting, so only a binary compiled inside the
+      # builder stage can prove it; this runs the assertion there.
+      - name: Verify native FIPS 140-3 module
+        run: make verify-fips
+
+  links:
+    name: Links
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2
+        with:
+          args: >-
+            --offline
+            --no-progress
+            'docs/**/*.md'
+            'README.md'
+          fail: true
+
+  e2e:
+    name: E2E
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: go.sum
+
+      # The cluster name must match KIND_CLUSTER in the Makefile: the action's default
+      # (chart-testing) is not it, which is what produced
+      # `kind load docker-image ... --name kind failed: no nodes found for cluster "kind"`.
+      - name: Create kind cluster
+        uses: helm/kind-action@ef37e7f390d99f746eb8b610417061a60e82a6cc # v1.14.0
+        with:
+          version: v0.32.0
+          cluster_name: floorist-e2e
+
+      # Builds the image, loads it into the cluster created above and runs the suite. The
+      # Makefile never creates or deletes the cluster here, so a failed create cannot be
+      # mistaken for a passing run.
+      - name: Run e2e tests
+        run: make test-e2e IMG=floorist:ci
+
+      - name: Dump controller logs
+        if: failure()
+        run: |
+          kubectl -n floorist-system logs -l control-plane=controller-manager --tail=200 ||
+            kubectl get all -A

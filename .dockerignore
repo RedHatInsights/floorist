@@ -1,0 +1,22 @@
+# Build inputs that must never enter the docker build context.
+# bin/ holds ~264 MB of local tooling (golangci-lint, controller-gen, setup-envtest and
+# a downloaded envtest control plane); without this file every `docker build` in CI and
+# in .tekton uploads it.
+bin/
+dist/
+vendor/
+
+.git/
+.github/
+.devcontainer/
+
+# Test and coverage output
+cover.out
+cover.internal.out
+coverage.txt
+*.test
+*.prof
+
+# Local scratch
+*.log
+.tmp/

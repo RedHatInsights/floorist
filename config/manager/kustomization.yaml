@@ -1,0 +1,18 @@
+resources:
+- manager.yaml
+
+replacements:
+- source:
+    kind: Deployment
+    name: controller-manager
+    fieldPath: spec.template.spec.containers.0.image
+  targets:
+  - select:
+      kind: Deployment
+      name: controller-manager
+    fieldPaths:
+    # Positional on purpose. A name selector (`env.[name=FLOORIST_IMAGE].value`) does not
+    # match names containing an underscore and then rewrites the value of *every* env entry
+    # in the list, which is how FLOORIST_IMAGE_TAG was silently set to the image name.
+    # env[0] is FLOORIST_IMAGE in manager.yaml; keep it first.
+    - spec.template.spec.containers.0.env.0.value

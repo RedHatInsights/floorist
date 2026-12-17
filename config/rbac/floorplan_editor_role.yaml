@@ -1,0 +1,32 @@
+# permissions for end users to edit floorplans.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  labels:
+    app.kubernetes.io/name: floorist
+    app.kubernetes.io/managed-by: kustomize
+    # Aggregation labels: without them a user holding cluster edit, or a member of
+    # dedicated-admins, loses FloorPlan access as soon as the ansible operator's roles are
+    # removed. The ClusterRole itself is prefixed by the kustomize namePrefix (floorist-).
+    rbac.authorization.k8s.io/aggregate-to-edit: "true"
+    managed.openshift.io/aggregate-to-dedicated-admins: cluster
+  name: floorplan-editor-role
+rules:
+- apiGroups:
+  - metrics.console.redhat.com
+  resources:
+  - floorplans
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - metrics.console.redhat.com
+  resources:
+  - floorplans/status
+  verbs:
+  - get

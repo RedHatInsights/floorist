@@ -1,0 +1,25 @@
+# permissions for end users to view floorplans.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  labels:
+    app.kubernetes.io/name: floorist
+    app.kubernetes.io/managed-by: kustomize
+    # See floorplan_editor_role.yaml: the labels are what makes cluster view include FloorPlans.
+    rbac.authorization.k8s.io/aggregate-to-view: "true"
+  name: floorplan-viewer-role
+rules:
+- apiGroups:
+  - metrics.console.redhat.com
+  resources:
+  - floorplans
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - metrics.console.redhat.com
+  resources:
+  - floorplans/status
+  verbs:
+  - get
